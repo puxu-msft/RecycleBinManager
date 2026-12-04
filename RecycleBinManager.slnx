@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/RecycleBinManager.Server/RecycleBinManager.Server.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/RecycleBinManager.Tests/RecycleBinManager.Tests.csproj" />
+  </Folder>
+</Solution>
