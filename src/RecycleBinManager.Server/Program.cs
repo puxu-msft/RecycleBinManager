@@ -424,15 +424,22 @@ return lifecycleCoord.DesiredExitCode;
 
 static string ResolveWebRootPath()
 {
-    var baseWwwroot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
-    if (Directory.Exists(baseWwwroot) && File.Exists(Path.Combine(baseWwwroot, "index.html")))
-        return baseWwwroot;
+    var candidates = new List<string>();
 
-    var cwdWwwroot = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot");
-    if (Directory.Exists(cwdWwwroot) && File.Exists(Path.Combine(cwdWwwroot, "index.html")))
-        return cwdWwwroot;
+    var processDir = Path.GetDirectoryName(Environment.ProcessPath);
+    if (!string.IsNullOrWhiteSpace(processDir))
+        candidates.Add(Path.Combine(processDir, "wwwroot"));
 
-    return baseWwwroot;
+    candidates.Add(Path.Combine(AppContext.BaseDirectory, "wwwroot"));
+    candidates.Add(Path.Combine(Directory.GetCurrentDirectory(), "wwwroot"));
+
+    foreach (var dir in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+    {
+        if (Directory.Exists(dir) && File.Exists(Path.Combine(dir, "index.html")))
+            return dir;
+    }
+
+    return candidates[0];
 }
 
 public partial class Program;

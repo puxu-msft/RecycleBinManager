@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>RecycleBinManager</AssemblyName>
     <RootNamespace>RecycleBinManager.Server</RootNamespace>
-    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <IsTransformWebConfigDisabled>true</IsTransformWebConfigDisabled>
   </PropertyGroup>
 
   <ItemGroup>

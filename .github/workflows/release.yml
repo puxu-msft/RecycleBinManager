@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and publish (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Determine release tag and version
+        id: meta
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+          if (-not $tag) { throw "Release tag could not be determined." }
+          $version = $tag -replace '^[vV]', ''
+          if ($version -notmatch '^\d+\.\d+\.\d+') {
+            throw "Invalid version derived from tag '$tag' -> '$version'"
+          }
+          $isPrerelease = if ($tag -match '-') { "true" } else { "false" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Tag: $tag | Version: $version | Prerelease: $isPrerelease"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Run backend tests
+        run: dotnet test RecycleBinManager.slnx -c Release --nologo --verbosity normal
+
+      - name: Publish and package Windows release archives (amd64 & arm64)
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
+          $outRoot = Join-Path $PWD "release-artifacts"
+          New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
+
+          $targets = @(
+            @{ Rid = "win-x64";   Arch = "win-amd64" },
+            @{ Rid = "win-arm64"; Arch = "win-arm64" }
+          )
+
+          foreach ($t in $targets) {
+            $stageDir = Join-Path $PWD "publish-stage\$($t.Arch)"
+            if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+            New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+            Write-Host "Publishing $($t.Rid) as $($t.Arch) (Version=$version)..."
+            dotnet publish src/RecycleBinManager.Server/RecycleBinManager.Server.csproj `
+              -c Release `
+              -r $t.Rid `
+              --self-contained true `
+              -p:PublishSingleFile=true `
+              -p:IncludeNativeLibrariesForSelfExtract=true `
+              -p:DebugType=none `
+              -p:DebugSymbols=false `
+              -p:Version=$version `
+              -o $stageDir `
+              --nologo
+
+            if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for $($t.Rid)" }
+
+            if (-not (Test-Path (Join-Path $stageDir "wwwroot\index.html"))) {
+              throw "wwwroot\index.html missing from published output for $($t.Rid)"
+            }
+
+            Copy-Item LICENSE (Join-Path $stageDir "LICENSE")
+
+            $zipName = "RecycleBinManager-$tag-$($t.Arch).zip"
+            $zipPath = Join-Path $outRoot $zipName
+            Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
+            Write-Host "Created $zipName ($((Get-Item $zipPath).Length) bytes)"
+          }
+
+          $checksumLines = Get-ChildItem $outRoot -Filter "*.zip" | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $checksumPath = Join-Path $outRoot "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllLines($checksumPath, $checksumLines, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "Generated SHA256SUMS.txt:"
+          Get-Content $checksumPath
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $isPrerelease = "${{ steps.meta.outputs.prerelease }}" -eq "true"
+          $files = Get-ChildItem "release-artifacts" -File | Sort-Object Name | ForEach-Object { $_.FullName }
+
+          $exists = $false
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          try {
+            & gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } finally {
+            $ErrorActionPreference = $prevPref
+          }
+
+          if ($exists) {
+            Write-Host "Release $tag already exists, uploading artifacts with --clobber..."
+            & gh release upload $tag @files --clobber
+          } else {
+            Write-Host "Creating GitHub Release $tag..."
+            $cmdArgs = @("release", "create", $tag) + $files + @("--title", "RecycleBinManager $tag", "--generate-notes")
+            if ($isPrerelease) { $cmdArgs += "--prerelease" }
+            & gh @cmdArgs
+          }
+
+          if ($LASTEXITCODE -ne 0) { throw "GitHub Release operation failed." }
