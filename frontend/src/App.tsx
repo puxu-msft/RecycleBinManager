@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ShieldAlert, ShieldPlus, X } from 'lucide-react';
 import { ApiError, api } from './api';
+import { AuditLogModal } from './components/AuditLogModal';
 import { BatchActionBar } from './components/BatchActionBar';
 import {
   ElevationReconnectModal,
@@ -59,6 +60,7 @@ export function App() {
     | { type: 'delete'; ids: string[] }
     | { type: 'orphan_cleanup' }
     | { type: 'preset'; editing: PresetDefinition | null }
+    | { type: 'audit' }
     | { type: 'shortcuts' }
     | { type: 'elevating'; previousInstanceId: string }
   >(null);
@@ -447,6 +449,7 @@ export function App() {
         showStats={showStats}
         onToggleStats={() => setShowStats((v) => !v)}
         onRefreshAll={handleRefreshAll}
+        onOpenAuditLog={() => setModalMode({ type: 'audit' })}
         onOpenShortcuts={() => setModalMode({ type: 'shortcuts' })}
         onRequestElevate={handleRequestElevate}
       />
@@ -666,6 +669,10 @@ export function App() {
             notify(`方案「${saved.name}」已保存`);
           }}
         />
+      )}
+
+      {modalMode?.type === 'audit' && (
+        <AuditLogModal onClose={() => setModalMode(null)} onNotify={notify} />
       )}
 
       {modalMode?.type === 'shortcuts' && <ShortcutsModal onClose={() => setModalMode(null)} />}

@@ -43,6 +43,8 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 builder.Services.AddSingleton(cli);
 builder.Services.AddSingleton<IVolumeEnumerator, WindowsVolumeEnumerator>();
 builder.Services.AddSingleton<ISidResolver, WindowsSidResolver>();
+builder.Services.AddSingleton<INativeFileMetadataProvider, WindowsNativeFileMetadataProvider>();
+builder.Services.AddSingleton<IAuditLogStore>(_ => new AuditLogStore());
 builder.Services.AddSingleton<WorkerLifecycleCoordinator>();
 builder.Services.AddSingleton<RecycleBinScanner>();
 builder.Services.AddSingleton<PresetStore>();
@@ -69,12 +71,13 @@ api.MapGet("/system/status", (RecycleBinScanner scanner, WorkerLifecycleCoordina
 
 api.MapPost("/system/elevate", (WorkerLifecycleCoordinator lifecycle, IHostApplicationLifetime lifetime) =>
 {
-    var (accepted, statusCode, message) = lifecycle.TryRequestElevateRestart(() => lifetime.StopApplication());
+    var (accepted, statusCode, message, auditId) = lifecycle.TryRequestElevateRestart(() => lifetime.StopApplication());
     return Results.Json(new
     {
         accepted,
         status = accepted ? "elevating" : "rejected",
         instanceId = lifecycle.InstanceId,
+        auditId,
         message
     }, statusCode: statusCode);
 });
@@ -377,6 +380,9 @@ api.MapDelete("/presets/{id}", (string id, PresetStore store) =>
         : Results.NotFound(new { error = "未找到可删除的自定义方案（内置方案不可删除）。" });
 });
 
+// Operation Audit Log endpoints
+api.MapAuditEndpoints();
+
 // SPA fallback for non-API routes
 app.MapFallback(async context =>
 {
@@ -402,6 +408,18 @@ app.MapFallback(async context =>
 
 var listenUrl = $"http://{cli.Host}:{effectivePort}";
 var lifecycleCoord = app.Services.GetRequiredService<WorkerLifecycleCoordinator>();
+var auditStoreSingleton = app.Services.GetRequiredService<IAuditLogStore>();
+app.Lifetime.ApplicationStopping.Register(() =>
+{
+    try
+    {
+        auditStoreSingleton.Flush();
+    }
+    catch
+    {
+        // Best-effort flush on process stop
+    }
+});
 app.Lifetime.ApplicationStarted.Register(() =>
 {
     var modeLabel = lifecycleCoord.IsAdministrator ? "管理员权限" : "标准权限";

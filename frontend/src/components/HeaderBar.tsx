@@ -1,4 +1,4 @@
-import { BarChart3, Keyboard, RefreshCw, ShieldAlert, ShieldCheck, ShieldPlus, Trash2 } from 'lucide-react';
+import { BarChart3, Keyboard, RefreshCw, ScrollText, ShieldAlert, ShieldCheck, ShieldPlus, Trash2 } from 'lucide-react';
 import type { OverviewResponse } from '../types';
 import { formatBytes, formatDateTime } from '../utils/format';
 
@@ -8,6 +8,7 @@ interface HeaderBarProps {
   showStats: boolean;
   onToggleStats: () => void;
   onRefreshAll: () => void;
+  onOpenAuditLog: () => void;
   onOpenShortcuts: () => void;
   onRequestElevate: () => void;
 }
@@ -18,6 +19,7 @@ export function HeaderBar({
   showStats,
   onToggleStats,
   onRefreshAll,
+  onOpenAuditLog,
   onOpenShortcuts,
   onRequestElevate
 }: HeaderBarProps) {
@@ -85,6 +87,10 @@ export function HeaderBar({
       </div>
 
       <div className="header-actions">
+        <button className="btn" onClick={onOpenAuditLog} title="查看所有删除、还原、提取与提权操作审计记录">
+          <ScrollText size={14} />
+          审计日志
+        </button>
         <button
           className={`btn btn-toggle ${showStats ? 'active' : ''}`}
           onClick={onToggleStats}

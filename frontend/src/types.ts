@@ -22,6 +22,7 @@ export interface ElevateRestartResponse {
   accepted: boolean;
   status: string;
   instanceId: string;
+  auditId?: string | null;
   message: string;
 }
 
@@ -236,6 +237,7 @@ export interface BatchItemResult {
 }
 
 export interface BatchOperationResponse {
+  auditId?: string | null;
   totalRequested: number;
   succeededCount: number;
   skippedCount: number;
@@ -283,4 +285,125 @@ export interface DiskUsageMeasureResponse {
   actualDiskSizeBytes: number;
   childItemCount: number;
   reparsePointSkippedCount: number;
+}
+
+export type AuditOperationType = 'delete' | 'restore' | 'extract' | 'elevate';
+export type AuditRecordStatus = 'succeeded' | 'partial' | 'failed' | 'skipped' | 'accepted' | 'rejected';
+export type AuditNodeKind = 'prefix' | 'file' | 'directory' | 'reparse_point' | 'unknown';
+
+export interface NativeFileIdentity {
+  kind: string;
+  volumeSerialNumber: string;
+  fileId: string;
+}
+
+export interface AuditRequestParameters {
+  conflictStrategy?: ConflictStrategy | null;
+  extractMode?: ExtractMode | null;
+  targetDirectory?: string | null;
+  deleteAfterExtract?: boolean | null;
+  isSupervised?: boolean | null;
+  accepted?: boolean | null;
+  httpStatusCode?: number | null;
+  message?: string | null;
+}
+
+export interface AuditTreeNode {
+  name: string;
+  nodeKind: AuditNodeKind;
+  isVirtualPrefix?: boolean;
+  isOperationTarget?: boolean;
+  isReparsePoint?: boolean;
+  sizeBytes: number;
+  recordedSizeBytes?: number | null;
+  descendantFileCount?: number | null;
+  descendantDirectoryCount?: number | null;
+  descendantReparsePointCount?: number | null;
+  createdAtUtc?: string | null;
+  lastWriteAtUtc?: string | null;
+  lastAccessAtUtc?: string | null;
+  deletedAtUtc?: string | null;
+  attributes?: string | null;
+  extension?: string | null;
+  hardLinkCount?: number | null;
+  nativeIdentity?: NativeFileIdentity | null;
+  itemId?: string | null;
+  volumeRoot?: string | null;
+  fileSystem?: string | null;
+  sid?: string | null;
+  accountName?: string | null;
+  isSidResolved?: boolean | null;
+  recycleKey?: string | null;
+  iFileVersion?: number | null;
+  healthStatus?: ItemHealthStatus | null;
+  hasIFile?: boolean | null;
+  hasRFile?: boolean | null;
+  iFilePath?: string | null;
+  rFilePath?: string | null;
+  resultStatus?: 'succeeded' | 'skipped' | 'failed' | null;
+  outputPath?: string | null;
+  resultMessage?: string | null;
+  requiresElevation?: boolean | null;
+  metadataError?: string | null;
+  children?: AuditTreeNode[] | null;
+}
+
+export interface AuditRecordSummary {
+  auditId: string;
+  schemaVersion: number;
+  metadataPolicy: string;
+  operationType: AuditOperationType;
+  status: AuditRecordStatus;
+  startedAtUtc: string;
+  completedAtUtc: string;
+  durationMs: number;
+  actorUser: string;
+  isAdministrator: boolean;
+  machineName: string;
+  instanceId?: string | null;
+  requestParameters?: AuditRequestParameters | null;
+  requestedCount: number;
+  succeededCount: number;
+  skippedCount: number;
+  failedCount: number;
+  requiresElevation: boolean;
+  totalNodeCount: number;
+  totalFileCount: number;
+  totalDirectoryCount: number;
+  totalReparsePointCount: number;
+  totalSizeBytes: number;
+  volumes: string[];
+  sids: string[];
+  samplePaths: string[];
+  detailFile?: string | null;
+  uncompressedBytes: number;
+  compressedBytes: number;
+}
+
+export interface AuditRecordDetailResponse {
+  summary: AuditRecordSummary;
+  roots: AuditTreeNode[];
+  appliedSearch?: string | null;
+  matchedNodeCount?: number | null;
+}
+
+export interface AuditQueryRequest {
+  operationTypes?: AuditOperationType[];
+  statuses?: AuditRecordStatus[];
+  search?: string;
+  fromUtc?: string | null;
+  toUtc?: string | null;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface AuditQueryResponse {
+  items: AuditRecordSummary[];
+  totalCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  storageDirectory: string;
+  recentRingBufferCount: number;
+  recentRingBufferCapacity: number;
 }

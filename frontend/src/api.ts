@@ -1,4 +1,7 @@
 import type {
+  AuditQueryRequest,
+  AuditQueryResponse,
+  AuditRecordDetailResponse,
   BatchOperationResponse,
   ConflictStrategy,
   DeleteSummaryResponse,
@@ -184,6 +187,40 @@ export const api = {
     const disposition = res.headers.get('Content-Disposition') ?? '';
     const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
     const filename = match ? decodeURIComponent(match[1]) : `recycle_bin_export.${format}`;
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  queryAuditLogs: (req: AuditQueryRequest) =>
+    requestJson<AuditQueryResponse>('/api/audit/query', {
+      method: 'POST',
+      body: JSON.stringify(req)
+    }),
+
+  getAuditDetail: (auditId: string, search?: string) => {
+    const q = search?.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';
+    return requestJson<AuditRecordDetailResponse>(`/api/audit/${encodeURIComponent(auditId)}${q}`);
+  },
+
+  exportAuditRecord: async (auditId: string, format: 'json' | 'csv') => {
+    const res = await fetch(
+      `/api/audit/${encodeURIComponent(auditId)}/export?format=${encodeURIComponent(format)}`
+    );
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new ApiError(body.error ?? `导出审计记录失败 (${res.status})`, res.status);
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get('Content-Disposition') ?? '';
+    const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
+    const filename = match ? decodeURIComponent(match[1]) : `audit_${auditId}.${format}`;
 
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

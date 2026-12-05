@@ -98,6 +98,7 @@ public sealed record BatchItemResult
 
 public sealed record BatchOperationResponse
 {
+    public string? AuditId { get; init; }
     public int TotalRequested { get; init; }
     public int SucceededCount { get; init; }
     public int SkippedCount { get; init; }

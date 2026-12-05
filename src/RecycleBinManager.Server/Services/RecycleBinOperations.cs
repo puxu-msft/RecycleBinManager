@@ -21,10 +21,20 @@ public sealed class RecycleBinOperations
     };
 
     private readonly RecycleBinScanner _scanner;
+    private readonly IAuditLogStore? _auditStore;
+    private readonly INativeFileMetadataProvider _metadataProvider;
+    private readonly string? _instanceId;
 
-    public RecycleBinOperations(RecycleBinScanner scanner)
+    public RecycleBinOperations(
+        RecycleBinScanner scanner,
+        IAuditLogStore? auditStore = null,
+        INativeFileMetadataProvider? metadataProvider = null,
+        WorkerLifecycleCoordinator? lifecycle = null)
     {
         _scanner = scanner;
+        _auditStore = auditStore;
+        _metadataProvider = metadataProvider ?? new WindowsNativeFileMetadataProvider();
+        _instanceId = lifecycle?.InstanceId;
     }
 
     private RecycleItem GetValidatedItem(ScanSnapshot snapshot, string itemId)
@@ -135,9 +145,12 @@ public sealed class RecycleBinOperations
 
     public BatchOperationResponse RestoreItems(RestoreRequest request)
     {
+        var startedAt = DateTimeOffset.UtcNow;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         var snapshot = _scanner.GetOrScanSnapshot();
         var results = new List<BatchItemResult>();
         var removedIds = new List<string>();
+        var capturedTargets = _auditStore is not null ? new List<CapturedAuditTarget>() : null;
 
         foreach (var id in request.ItemIds.Distinct(StringComparer.Ordinal))
         {
@@ -154,19 +167,28 @@ public sealed class RecycleBinOperations
                     Status = "failed",
                     Message = ex.Message
                 });
+                capturedTargets?.Add(AuditTreeBuilder.CreateMissingItemTarget(id, ex.Message));
                 continue;
             }
+
+            // Capture complete metadata & directory tree BEFORE any disk mutation occurs
+            var captured = capturedTargets is not null
+                ? AuditTreeBuilder.CaptureItemPreOperation(item, _metadataProvider)
+                : null;
 
             if (item.HealthStatus != ItemHealthStatus.Normal || !item.HasRFile ||
                 string.IsNullOrWhiteSpace(item.RFilePath) || string.IsNullOrWhiteSpace(item.OriginalPath))
             {
-                results.Add(new BatchItemResult
+                var failRes = new BatchItemResult
                 {
                     ItemId = item.Id,
                     OriginalName = item.OriginalName,
                     Status = "failed",
                     Message = "仅正常配对的条目支持原位还原，异常项请使用提取或清理。"
-                });
+                };
+                results.Add(failRes);
+                if (captured is not null)
+                    capturedTargets!.Add(AuditTreeBuilder.AttachResult(captured, failRes));
                 continue;
             }
 
@@ -180,14 +202,17 @@ public sealed class RecycleBinOperations
                     switch (request.ConflictStrategy)
                     {
                         case ConflictStrategy.Skip:
-                            results.Add(new BatchItemResult
+                            var skipRes = new BatchItemResult
                             {
                                 ItemId = item.Id,
                                 OriginalName = item.OriginalName,
                                 Status = "skipped",
                                 OutputPath = targetPath,
                                 Message = "目标已存在，按策略跳过。"
-                            });
+                            };
+                            results.Add(skipRes);
+                            if (captured is not null)
+                                capturedTargets!.Add(AuditTreeBuilder.AttachResult(captured, skipRes));
                             continue;
 
                         case ConflictStrategy.Rename:
@@ -209,30 +234,47 @@ public sealed class RecycleBinOperations
                 }
 
                 removedIds.Add(item.Id);
-                results.Add(new BatchItemResult
+                var okRes = new BatchItemResult
                 {
                     ItemId = item.Id,
                     OriginalName = item.OriginalName,
                     Status = "succeeded",
                     OutputPath = targetPath,
                     Message = targetPath == item.OriginalPath ? "已还原到原路径。" : $"已重命名还原到: {targetPath}"
-                });
+                };
+                results.Add(okRes);
+                if (captured is not null)
+                    capturedTargets!.Add(AuditTreeBuilder.AttachResult(captured, okRes));
             }
             catch (Exception ex)
             {
-                results.Add(new BatchItemResult
+                var errRes = new BatchItemResult
                 {
                     ItemId = item.Id,
                     OriginalName = item.OriginalName,
                     Status = "failed",
                     Message = $"还原失败: {ex.Message}",
                     RequiresElevation = PermissionClassifier.RequiresElevation(ex, snapshot.IsAdministrator)
-                });
+                };
+                results.Add(errRes);
+                if (captured is not null)
+                    capturedTargets!.Add(AuditTreeBuilder.AttachResult(captured, errRes));
             }
         }
 
         _scanner.RemoveItemsFromCache(removedIds);
-        return BuildBatchResponse(results);
+        sw.Stop();
+
+        var auditId = TryRecordBatchAudit(
+            AuditOperationType.Restore,
+            snapshot,
+            startedAt,
+            sw.ElapsedMilliseconds,
+            new AuditRequestParameters { ConflictStrategy = request.ConflictStrategy },
+            results,
+            capturedTargets);
+
+        return BuildBatchResponse(results, auditId);
     }
 
     public BatchOperationResponse ExtractItems(ExtractRequest request)
@@ -244,10 +286,13 @@ public sealed class RecycleBinOperations
         if (targetRoot.Contains("$Recycle.Bin", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("目标目录不能位于 $Recycle.Bin 内部。");
 
+        var startedAt = DateTimeOffset.UtcNow;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         var snapshot = _scanner.GetOrScanSnapshot();
         Directory.CreateDirectory(PathSafety.ToLongPath(targetRoot));
         var results = new List<BatchItemResult>();
         var removedIds = new List<string>();
+        var capturedTargets = _auditStore is not null ? new List<CapturedAuditTarget>() : null;
 
         foreach (var id in request.ItemIds.Distinct(StringComparer.Ordinal))
         {
@@ -265,18 +310,27 @@ public sealed class RecycleBinOperations
                     Message = ex.Message,
                     RequiresElevation = PermissionClassifier.RequiresElevation(ex, snapshot.IsAdministrator)
                 });
+                capturedTargets?.Add(AuditTreeBuilder.CreateMissingItemTarget(id, ex.Message));
                 continue;
             }
 
+            // Capture complete metadata & directory tree BEFORE extracting (and before optional DeleteAfterExtract)
+            var captured = capturedTargets is not null
+                ? AuditTreeBuilder.CaptureItemPreOperation(item, _metadataProvider)
+                : null;
+
             if (!item.HasRFile || string.IsNullOrWhiteSpace(item.RFilePath) || !PathSafety.PathExists(item.RFilePath))
             {
-                results.Add(new BatchItemResult
+                var failRes = new BatchItemResult
                 {
                     ItemId = item.Id,
                     OriginalName = item.OriginalName,
                     Status = "failed",
                     Message = "该条目缺少 $R 数据文件，无法提取。"
-                });
+                };
+                results.Add(failRes);
+                if (captured is not null)
+                    capturedTargets!.Add(AuditTreeBuilder.AttachResult(captured, failRes));
                 continue;
             }
 
@@ -296,14 +350,17 @@ public sealed class RecycleBinOperations
                     switch (request.ConflictStrategy)
                     {
                         case ConflictStrategy.Skip:
-                            results.Add(new BatchItemResult
+                            var skipRes = new BatchItemResult
                             {
                                 ItemId = item.Id,
                                 OriginalName = item.OriginalName,
                                 Status = "skipped",
                                 OutputPath = destinationPath,
                                 Message = "目标已存在，按策略跳过。"
-                            });
+                            };
+                            results.Add(skipRes);
+                            if (captured is not null)
+                                capturedTargets!.Add(AuditTreeBuilder.AttachResult(captured, skipRes));
                             continue;
 
                         case ConflictStrategy.Rename:
@@ -329,32 +386,55 @@ public sealed class RecycleBinOperations
                     removedIds.Add(item.Id);
                 }
 
-                results.Add(new BatchItemResult
+                var okRes = new BatchItemResult
                 {
                     ItemId = item.Id,
                     OriginalName = item.OriginalName,
                     Status = "succeeded",
                     OutputPath = destinationPath,
                     Message = request.DeleteAfterExtract ? "已提取并从回收站移除。" : "已成功提取。"
-                });
+                };
+                results.Add(okRes);
+                if (captured is not null)
+                    capturedTargets!.Add(AuditTreeBuilder.AttachResult(captured, okRes));
             }
             catch (Exception ex)
             {
-                results.Add(new BatchItemResult
+                var errRes = new BatchItemResult
                 {
                     ItemId = item.Id,
                     OriginalName = item.OriginalName,
                     Status = "failed",
                     Message = $"提取失败: {ex.Message}",
                     RequiresElevation = PermissionClassifier.RequiresElevation(ex, snapshot.IsAdministrator)
-                });
+                };
+                results.Add(errRes);
+                if (captured is not null)
+                    capturedTargets!.Add(AuditTreeBuilder.AttachResult(captured, errRes));
             }
         }
 
         if (removedIds.Count > 0)
             _scanner.RemoveItemsFromCache(removedIds);
 
-        return BuildBatchResponse(results);
+        sw.Stop();
+
+        var auditId = TryRecordBatchAudit(
+            AuditOperationType.Extract,
+            snapshot,
+            startedAt,
+            sw.ElapsedMilliseconds,
+            new AuditRequestParameters
+            {
+                TargetDirectory = targetRoot,
+                ExtractMode = request.Mode,
+                ConflictStrategy = request.ConflictStrategy,
+                DeleteAfterExtract = request.DeleteAfterExtract
+            },
+            results,
+            capturedTargets);
+
+        return BuildBatchResponse(results, auditId);
     }
 
     public DeleteSummaryResponse GetDeleteSummary(DeleteSummaryRequest request)
@@ -391,9 +471,12 @@ public sealed class RecycleBinOperations
 
     public BatchOperationResponse PermanentDeleteItems(DeleteRequest request)
     {
+        var startedAt = DateTimeOffset.UtcNow;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         var snapshot = _scanner.GetOrScanSnapshot();
         var results = new List<BatchItemResult>();
         var removedIds = new List<string>();
+        var capturedTargets = _auditStore is not null ? new List<CapturedAuditTarget>() : null;
 
         foreach (var id in request.ItemIds.Distinct(StringComparer.Ordinal))
         {
@@ -410,8 +493,14 @@ public sealed class RecycleBinOperations
                     Status = "failed",
                     Message = ex.Message
                 });
+                capturedTargets?.Add(AuditTreeBuilder.CreateMissingItemTarget(id, ex.Message));
                 continue;
             }
+
+            // Capture complete metadata & directory tree BEFORE permanently deleting disk files
+            var captured = capturedTargets is not null
+                ? AuditTreeBuilder.CaptureItemPreOperation(item, _metadataProvider)
+                : null;
 
             try
             {
@@ -430,29 +519,46 @@ public sealed class RecycleBinOperations
                 }
 
                 removedIds.Add(item.Id);
-                results.Add(new BatchItemResult
+                var okRes = new BatchItemResult
                 {
                     ItemId = item.Id,
                     OriginalName = item.OriginalName,
                     Status = "succeeded",
                     Message = "已永久删除。"
-                });
+                };
+                results.Add(okRes);
+                if (captured is not null)
+                    capturedTargets!.Add(AuditTreeBuilder.AttachResult(captured, okRes));
             }
             catch (Exception ex)
             {
-                results.Add(new BatchItemResult
+                var errRes = new BatchItemResult
                 {
                     ItemId = item.Id,
                     OriginalName = item.OriginalName,
                     Status = "failed",
                     Message = $"永久删除失败: {ex.Message}",
                     RequiresElevation = PermissionClassifier.RequiresElevation(ex, snapshot.IsAdministrator)
-                });
+                };
+                results.Add(errRes);
+                if (captured is not null)
+                    capturedTargets!.Add(AuditTreeBuilder.AttachResult(captured, errRes));
             }
         }
 
         _scanner.RemoveItemsFromCache(removedIds);
-        return BuildBatchResponse(results);
+        sw.Stop();
+
+        var auditId = TryRecordBatchAudit(
+            AuditOperationType.Delete,
+            snapshot,
+            startedAt,
+            sw.ElapsedMilliseconds,
+            null,
+            results,
+            capturedTargets);
+
+        return BuildBatchResponse(results, auditId);
     }
 
     public DiskUsageMeasureResponse MeasureItemDiskUsage(string itemId)
@@ -862,10 +968,112 @@ public sealed class RecycleBinOperations
         return Encoding.UTF8.GetString(buffer);
     }
 
-    private static BatchOperationResponse BuildBatchResponse(List<BatchItemResult> results)
+    private string? TryRecordBatchAudit(
+        AuditOperationType operationType,
+        ScanSnapshot snapshot,
+        DateTimeOffset startedAtUtc,
+        long durationMs,
+        AuditRequestParameters? requestParameters,
+        List<BatchItemResult> results,
+        List<CapturedAuditTarget>? capturedTargets)
+    {
+        if (_auditStore is null || capturedTargets is null || results.Count == 0)
+            return null;
+
+        try
+        {
+            var completedAtUtc = DateTimeOffset.UtcNow;
+            var roots = AuditTreeBuilder.BuildPrefixCompressedRoots(capturedTargets);
+            var (totalNodes, totalFiles, totalDirs, totalReparse, totalSize) = AuditTreeBuilder.ComputeTreeStats(roots);
+
+            int succeeded = results.Count(r => r.Status == "succeeded");
+            int skipped = results.Count(r => r.Status == "skipped");
+            int failed = results.Count(r => r.Status == "failed");
+            bool requiresElevation = results.Any(r => r.RequiresElevation);
+
+            var status = ComputeBatchStatus(results.Count, succeeded, skipped, failed);
+
+            var volumes = capturedTargets
+                .Select(t => t.VolumeRoot)
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(v => v, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var sids = capturedTargets
+                .Select(t => t.Sid)
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var samplePaths = capturedTargets
+                .Select(t => !string.IsNullOrWhiteSpace(t.OriginalPath) ? t.OriginalPath : t.Node.Name)
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(5)
+                .ToList();
+
+            var auditId = AuditLogStore.GenerateAuditId(startedAtUtc);
+            var summary = new AuditRecordSummary
+            {
+                AuditId = auditId,
+                SchemaVersion = AuditPolicies.CurrentSchemaVersion,
+                MetadataPolicy = AuditPolicies.MetadataOnlyNoContentRead,
+                OperationType = operationType,
+                Status = status,
+                StartedAtUtc = startedAtUtc,
+                CompletedAtUtc = completedAtUtc,
+                DurationMs = durationMs,
+                ActorUser = snapshot.CurrentUser,
+                IsAdministrator = snapshot.IsAdministrator,
+                MachineName = Environment.MachineName,
+                InstanceId = _instanceId,
+                RequestParameters = requestParameters,
+                RequestedCount = results.Count,
+                SucceededCount = succeeded,
+                SkippedCount = skipped,
+                FailedCount = failed,
+                RequiresElevation = requiresElevation,
+                TotalNodeCount = totalNodes,
+                TotalFileCount = totalFiles,
+                TotalDirectoryCount = totalDirs,
+                TotalReparsePointCount = totalReparse,
+                TotalSizeBytes = totalSize,
+                Volumes = volumes,
+                Sids = sids,
+                SamplePaths = samplePaths
+            };
+
+            var recorded = _auditStore.Record(new AuditRecordDetail
+            {
+                Summary = summary,
+                Roots = roots
+            });
+
+            return recorded.AuditId;
+        }
+        catch
+        {
+            // Never let audit recording errors break already-executed file operations
+            return null;
+        }
+    }
+
+    private static AuditRecordStatus ComputeBatchStatus(int total, int succeeded, int skipped, int failed)
+    {
+        if (total == 0) return AuditRecordStatus.Skipped;
+        if (failed == 0 && skipped == 0) return AuditRecordStatus.Succeeded;
+        if (succeeded == 0 && failed == 0 && skipped > 0) return AuditRecordStatus.Skipped;
+        if (succeeded == 0 && skipped == 0 && failed > 0) return AuditRecordStatus.Failed;
+        return AuditRecordStatus.Partial;
+    }
+
+    private static BatchOperationResponse BuildBatchResponse(List<BatchItemResult> results, string? auditId = null)
     {
         return new BatchOperationResponse
         {
+            AuditId = auditId,
             TotalRequested = results.Count,
             SucceededCount = results.Count(r => r.Status == "succeeded"),
             SkippedCount = results.Count(r => r.Status == "skipped"),

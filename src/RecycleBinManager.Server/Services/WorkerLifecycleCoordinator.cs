@@ -5,6 +5,7 @@ namespace RecycleBinManager.Server.Services;
 public sealed class WorkerLifecycleCoordinator
 {
     private readonly ISidResolver _sidResolver;
+    private readonly IAuditLogStore? _auditStore;
     private readonly string? _controlToken;
     private int _exitCode = SupervisorExitCodes.Normal;
     private int _shutdownScheduled;
@@ -15,9 +16,10 @@ public sealed class WorkerLifecycleCoordinator
     public string? LastElevationMessage { get; }
     public int DesiredExitCode => Volatile.Read(ref _exitCode);
 
-    public WorkerLifecycleCoordinator(CliOptions cli, ISidResolver sidResolver)
+    public WorkerLifecycleCoordinator(CliOptions cli, ISidResolver sidResolver, IAuditLogStore? auditStore = null)
     {
         _sidResolver = sidResolver;
+        _auditStore = auditStore;
         IsSupervised = cli.IsSupervised;
         _controlToken = cli.ControlToken;
 
@@ -41,16 +43,31 @@ public sealed class WorkerLifecycleCoordinator
             System.Text.Encoding.UTF8.GetBytes(providedToken));
     }
 
-    public (bool Accepted, int StatusCode, string Message) TryRequestElevateRestart(Action stopApplication, int delayMs = 150)
+    public (bool Accepted, int StatusCode, string Message, string? AuditId) TryRequestElevateRestart(Action stopApplication, int delayMs = 150)
     {
         if (IsAdministrator)
-            return (false, StatusCodes.Status400BadRequest, "当前服务已经以管理员权限运行，无需重复提权。");
+        {
+            const string msg = "当前服务已经以管理员权限运行，无需重复提权。";
+            var auditId = TryAuditElevation(false, StatusCodes.Status400BadRequest, msg);
+            return (false, StatusCodes.Status400BadRequest, msg, auditId);
+        }
 
         if (!IsSupervised)
-            return (false, StatusCodes.Status409Conflict, "当前进程未由命令行 Wrapper 托管（可能使用了 --worker / --no-wrapper），不支持自动提权重启。请直接通过默认命令行入口启动。");
+        {
+            const string msg = "当前进程未由命令行 Wrapper 托管（可能使用了 --worker / --no-wrapper），不支持自动提权重启。请直接通过默认命令行入口启动。";
+            var auditId = TryAuditElevation(false, StatusCodes.Status409Conflict, msg);
+            return (false, StatusCodes.Status409Conflict, msg, auditId);
+        }
 
         if (Interlocked.CompareExchange(ref _shutdownScheduled, 1, 0) != 0)
-            return (true, StatusCodes.Status202Accepted, "提权重启已在进行中。");
+        {
+            TryFlushAudit();
+            return (true, StatusCodes.Status202Accepted, "提权重启已在进行中。", null);
+        }
+
+        const string acceptedMsg = "正在关闭标准权限工作进程并请求提权重启，请在 Windows UAC 弹窗中确认。";
+        // Record & synchronously flush BEFORE stopping the worker process
+        var acceptedAuditId = TryAuditElevation(true, StatusCodes.Status202Accepted, acceptedMsg);
 
         Volatile.Write(ref _exitCode, SupervisorExitCodes.ElevateRestart);
 
@@ -58,10 +75,11 @@ public sealed class WorkerLifecycleCoordinator
         {
             if (delayMs > 0)
                 await Task.Delay(delayMs);
+            TryFlushAudit();
             stopApplication();
         });
 
-        return (true, StatusCodes.Status202Accepted, "正在关闭标准权限工作进程并请求提权重启，请在 Windows UAC 弹窗中确认。");
+        return (true, StatusCodes.Status202Accepted, acceptedMsg, acceptedAuditId);
     }
 
     public (bool Accepted, int StatusCode, string Message) TryRequestGracefulShutdown(string? providedToken, Action stopApplication, int delayMs = 50)
@@ -73,15 +91,50 @@ public sealed class WorkerLifecycleCoordinator
             return (true, StatusCodes.Status202Accepted, "正在关闭工作进程。");
 
         Volatile.Write(ref _exitCode, SupervisorExitCodes.Normal);
+        TryFlushAudit();
 
         _ = Task.Run(async () =>
         {
             if (delayMs > 0)
                 await Task.Delay(delayMs);
+            TryFlushAudit();
             stopApplication();
         });
 
         return (true, StatusCodes.Status202Accepted, "已接受关闭指令。");
+    }
+
+    private string? TryAuditElevation(bool accepted, int statusCode, string message)
+    {
+        if (_auditStore is null) return null;
+        try
+        {
+            var summary = _auditStore.RecordElevation(
+                _sidResolver.GetCurrentUserName(),
+                IsAdministrator,
+                InstanceId,
+                IsSupervised,
+                accepted,
+                statusCode,
+                message);
+            return summary.AuditId;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void TryFlushAudit()
+    {
+        try
+        {
+            _auditStore?.Flush();
+        }
+        catch
+        {
+            // Best-effort flush before shutdown
+        }
     }
 
     public SystemStatusResponse BuildSystemStatus(ScanSnapshot snapshot)

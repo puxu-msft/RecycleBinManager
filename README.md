@@ -33,6 +33,13 @@ dotnet run --project src\RecycleBinManager.Server\RecycleBinManager.Server.cspro
 - 触发提权后，工作进程释放同一端口并以约定退出码退出，Wrapper 接管触发 Windows UAC 拉起管理员权限工作进程，Web UI 在原页面自动重连并重新扫描；若取消 UAC，Wrapper 会自动回退拉起标准权限工作进程。
 - 在终端按 `Ctrl+C` 时，Wrapper 会通过本机控制通道通知工作进程（含已提权实例）优雅退出。
 
+## 操作审计记录
+
+所有变更类操作（永久删除、还原、提取含提取后删除、提权重启请求）均自动留存本地操作审计记录：
+- **仅元数据与零内容读取（`metadata_only_no_content_read`）**：严格不读取也不保存任何文件内容；操作前通过 Windows 原生元数据 API（`CreateFileW` 零数据访问权限 + `GetFileInformationByHandleEx(FileIdInfo)` / `GetFileInformationByHandle`）采集 128-bit `FileId`、卷序列号、大小、创建/修改/访问时间、文件属性、`$I/$R` 信息与递归目录树（严格跳过重解析点/符号链接）。
+- **树状前缀压缩与有界内存缓冲**：默认持久化至 `%LocalAppData%\RecycleBinManager\audit\`，采用月度追加 JSONL 索引（`index/yyyy-MM.jsonl`）与前缀压缩 + GZip 树状详情文件（`details/yyyy-MM/<auditId>.tree.json.gz`）；写入热路径经有界内存环形缓冲区削峰并在查询、提权重启及进程退出前强制刷盘，超大目录树直接流式压缩落盘。
+- **Web UI 与导出**：点击顶栏「审计日志」可按操作类型、状态、关键字与时间范围检索记录，展开查看树状文件元信息并一键导出树状 JSON 或逐文件展平 CSV。
+
 ## 发布可执行文件
 
 ```powershell
