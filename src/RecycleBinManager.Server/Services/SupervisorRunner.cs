@@ -112,10 +112,60 @@ public sealed class WindowsWorkerProcessLauncher : IWorkerProcessLauncher
         if (string.Equals(exeName, "dotnet.exe", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(exeName, "dotnet", StringComparison.OrdinalIgnoreCase))
         {
-            _entryDllPath = entryDllPath ?? Assembly.GetEntryAssembly()?.Location;
+            _entryDllPath = ResolveEntryDllPath(
+                entryDllPath,
+                Environment.GetCommandLineArgs(),
+                AppContext.BaseDirectory,
+                Assembly.GetEntryAssembly()?.GetName().Name);
+
             if (string.IsNullOrWhiteSpace(_entryDllPath))
                 throw new InvalidOperationException("通过 dotnet 启动时未能确定入口程序集路径。");
         }
+    }
+
+    public static string? ResolveEntryDllPath(
+        string? explicitEntryDllPath,
+        IReadOnlyList<string>? commandLineArgs,
+        string? baseDirectory,
+        string? entryAssemblyName)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitEntryDllPath))
+            return explicitEntryDllPath;
+
+        if (commandLineArgs is { Count: > 0 })
+        {
+            var firstArg = commandLineArgs[0];
+            if (!string.IsNullOrWhiteSpace(firstArg) &&
+                firstArg.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var fullPath = Path.GetFullPath(firstArg);
+                    if (File.Exists(fullPath))
+                        return fullPath;
+                }
+                catch
+                {
+                    // Fall through to AppContext.BaseDirectory strategy
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseDirectory) && !string.IsNullOrWhiteSpace(entryAssemblyName))
+        {
+            try
+            {
+                var candidate = Path.GetFullPath(Path.Combine(baseDirectory, entryAssemblyName + ".dll"));
+                if (File.Exists(candidate))
+                    return candidate;
+            }
+            catch
+            {
+                // Ignore invalid path characters
+            }
+        }
+
+        return null;
     }
 
     public List<string> BuildWorkerArguments(WorkerLaunchRequest request)

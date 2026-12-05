@@ -125,6 +125,43 @@ public class SupervisorAndPermissionTests
     }
 
     [Fact]
+    public void WindowsWorkerProcessLauncher_ResolveEntryDllPath_PrefersExistingCmdArgAndFallsBackToBaseDirectory()
+    {
+        using var ws = new TempTestWorkspace();
+        var cmdDllDir = Path.Combine(ws.RootDir, "cmd");
+        var baseDir = Path.Combine(ws.RootDir, "base");
+        Directory.CreateDirectory(cmdDllDir);
+        Directory.CreateDirectory(baseDir);
+
+        var cmdDll = Path.Combine(cmdDllDir, "RecycleBinManager.dll");
+        var fallbackDll = Path.Combine(baseDir, "RecycleBinManager.dll");
+        File.WriteAllBytes(cmdDll, [0x00]);
+        File.WriteAllBytes(fallbackDll, [0x00]);
+
+        // 1. Explicit path always takes precedence
+        Assert.Equal(
+            @"D:\Explicit\App.dll",
+            WindowsWorkerProcessLauncher.ResolveEntryDllPath(@"D:\Explicit\App.dll", [cmdDll], baseDir, "RecycleBinManager"));
+
+        // 2. Existing .dll in command-line args[0] is resolved and normalized to full path
+        var unnormalizedCmdDll = Path.Combine(cmdDllDir, ".", "RecycleBinManager.dll");
+        Assert.Equal(
+            Path.GetFullPath(cmdDll),
+            WindowsWorkerProcessLauncher.ResolveEntryDllPath(null, [unnormalizedCmdDll, "--port", "5178"], baseDir, "RecycleBinManager"));
+
+        // 3. Non-.dll or missing args[0] falls back to AppContext.BaseDirectory + <AssemblyName>.dll
+        Assert.Equal(
+            Path.GetFullPath(fallbackDll),
+            WindowsWorkerProcessLauncher.ResolveEntryDllPath(null, [@"C:\missing\nope.exe"], baseDir, "RecycleBinManager"));
+        Assert.Equal(
+            Path.GetFullPath(fallbackDll),
+            WindowsWorkerProcessLauncher.ResolveEntryDllPath(null, [Path.Combine(ws.RootDir, "missing.dll")], baseDir, "RecycleBinManager"));
+
+        // 4. Returns null when neither command-line arg nor fallback exists
+        Assert.Null(WindowsWorkerProcessLauncher.ResolveEntryDllPath(null, [Path.Combine(ws.RootDir, "missing.dll")], baseDir, "OtherAssembly"));
+    }
+
+    [Fact]
     public async Task SupervisorRunner_ExitCode42_TriggersElevationOnSamePortWithoutReopeningBrowser()
     {
         var launcher = new ScriptedLauncher();

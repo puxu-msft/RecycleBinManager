@@ -5,7 +5,7 @@ import path from 'node:path';
 export default defineConfig({
   plugins: [react()],
   build: {
-    outDir: path.resolve(__dirname, '../src/RecycleBinManager.Server/wwwroot'),
+    outDir: path.resolve(import.meta.dirname, '../src/RecycleBinManager.Server/wwwroot'),
     emptyOutDir: true,
     sourcemap: false
   },
