@@ -42,26 +42,56 @@ public static class AuditEndpoints
                 : Results.NotFound(new { error = "未找到对应的审计记录。" });
         });
 
-        api.MapGet("/audit/{auditId}/export", (string auditId, string? format, IAuditLogStore auditStore) =>
+        api.MapGet("/audit/{auditId}/export", async (
+            string auditId,
+            string? format,
+            HttpContext http,
+            IAuditLogStore auditStore,
+            CancellationToken ct) =>
         {
             var fmt = string.IsNullOrWhiteSpace(format) ? "json" : format.Trim().ToLowerInvariant();
             if (fmt == "json")
             {
-                var bytes = auditStore.ExportJson(auditId);
-                return bytes is not null
-                    ? Results.File(bytes, "application/json; charset=utf-8", $"audit_{auditId}.json")
-                    : Results.NotFound(new { error = "未找到对应的审计记录。" });
+                var found = await auditStore.TryExportJsonToStreamAsync(
+                    auditId,
+                    () =>
+                    {
+                        http.Response.ContentType = "application/json; charset=utf-8";
+                        http.Response.Headers.ContentDisposition = $"attachment; filename=\"audit_{auditId}.json\"";
+                        return http.Response.Body;
+                    },
+                    ct);
+
+                if (!found)
+                {
+                    http.Response.StatusCode = StatusCodes.Status404NotFound;
+                    await http.Response.WriteAsJsonAsync(new { error = "未找到对应的审计记录。" }, ct);
+                }
+                return;
             }
 
             if (fmt == "csv")
             {
-                var bytes = auditStore.ExportCsv(auditId);
-                return bytes is not null
-                    ? Results.File(bytes, "text/csv; charset=utf-8", $"audit_{auditId}.csv")
-                    : Results.NotFound(new { error = "未找到对应的审计记录。" });
+                var found = await auditStore.TryExportCsvToStreamAsync(
+                    auditId,
+                    () =>
+                    {
+                        http.Response.ContentType = "text/csv; charset=utf-8";
+                        http.Response.Headers.ContentDisposition = $"attachment; filename=\"audit_{auditId}.csv\"";
+                        return http.Response.Body;
+                    },
+                    ct);
+
+                if (!found)
+                {
+                    http.Response.StatusCode = StatusCodes.Status404NotFound;
+                    await http.Response.WriteAsJsonAsync(new { error = "未找到对应的审计记录。" }, ct);
+                }
+                return;
             }
 
-            return Results.BadRequest(new { error = "不支持的导出格式，仅支持 json 或 csv。" });
+            http.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await http.Response.WriteAsJsonAsync(new { error = "不支持的导出格式，仅支持 json 或 csv。" }, ct);
         });
 
         return api;

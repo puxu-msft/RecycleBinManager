@@ -35,6 +35,25 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  try {
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+  } finally {
+    a.remove();
+    // Defer revoke slightly so Chromium/WebView2 finishes initiating large blob downloads without leaking.
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -68,60 +87,66 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getSystemStatus: () => requestJson<SystemStatus>('/api/system/status'),
+  getSystemStatus: (signal?: AbortSignal) => requestJson<SystemStatus>('/api/system/status', { signal }),
 
-  requestElevateRestart: () =>
-    requestJson<ElevateRestartResponse>('/api/system/elevate', { method: 'POST' }),
+  requestElevateRestart: (signal?: AbortSignal) =>
+    requestJson<ElevateRestartResponse>('/api/system/elevate', { method: 'POST', signal }),
 
-  getOverview: () => requestJson<OverviewResponse>('/api/overview'),
+  getOverview: (signal?: AbortSignal) => requestJson<OverviewResponse>('/api/overview', { signal }),
 
-  refreshScan: (volume?: string) => {
+  refreshScan: (volume?: string, signal?: AbortSignal) => {
     const q = volume ? `?volume=${encodeURIComponent(volume)}` : '';
-    return requestJson<OverviewResponse>(`/api/scan/refresh${q}`, { method: 'POST' });
+    return requestJson<OverviewResponse>(`/api/scan/refresh${q}`, { method: 'POST', signal });
   },
 
-  queryItems: (req: ItemQueryRequest) =>
+  queryItems: (req: ItemQueryRequest, signal?: AbortSignal) =>
     requestJson<ItemQueryResponse>('/api/items/query', {
       method: 'POST',
-      body: JSON.stringify(req)
+      body: JSON.stringify(req),
+      signal
     }),
 
-  selectAllIds: (filter?: ItemFilter, sort?: SortCriterion[]) =>
+  selectAllIds: (filter?: ItemFilter, sort?: SortCriterion[], signal?: AbortSignal) =>
     requestJson<SelectIdsResponse>('/api/items/select-ids', {
       method: 'POST',
-      body: JSON.stringify({ filter, sort })
+      body: JSON.stringify({ filter, sort }),
+      signal
     }),
 
-  getFilteredStats: (filter?: ItemFilter) =>
+  getFilteredStats: (filter?: ItemFilter, signal?: AbortSignal) =>
     requestJson<StatsResponse>('/api/stats', {
       method: 'POST',
-      body: JSON.stringify({ filter })
+      body: JSON.stringify({ filter }),
+      signal
     }),
 
-  measureDiskUsage: (itemId: string) =>
+  measureDiskUsage: (itemId: string, signal?: AbortSignal) =>
     requestJson<DiskUsageMeasureResponse>(`/api/items/${encodeURIComponent(itemId)}/measure`, {
-      method: 'POST'
+      method: 'POST',
+      signal
     }),
 
-  browseDirectory: (itemId: string, path = '', page = 1, pageSize = 200) => {
+  browseDirectory: (itemId: string, path = '', page = 1, pageSize = 200, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (path) params.set('path', path);
     params.set('page', String(page));
     params.set('pageSize', String(pageSize));
     return requestJson<DirectoryBrowseResponse>(
-      `/api/items/${encodeURIComponent(itemId)}/browse?${params.toString()}`
+      `/api/items/${encodeURIComponent(itemId)}/browse?${params.toString()}`,
+      { signal }
     );
   },
 
-  previewFile: (itemId: string, path = '') => {
+  previewFile: (itemId: string, path = '', signal?: AbortSignal) => {
     const q = path ? `?path=${encodeURIComponent(path)}` : '';
-    return requestJson<FilePreviewResponse>(`/api/items/${encodeURIComponent(itemId)}/preview${q}`);
+    return requestJson<FilePreviewResponse>(`/api/items/${encodeURIComponent(itemId)}/preview${q}`, { signal });
   },
 
-  precheckRestore: (itemIds: string[]) =>
+  precheckRestore: (itemIds: string[], signal?: AbortSignal) =>
     requestJson<RestorePrecheckResponse>('/api/operations/restore/precheck', {
       method: 'POST',
-      body: JSON.stringify({ itemIds })
+      body: JSON.stringify({ itemIds }),
+      signal
     }),
 
   restoreItems: (itemIds: string[], conflictStrategy: ConflictStrategy) =>
@@ -142,10 +167,11 @@ export const api = {
       body: JSON.stringify({ itemIds, targetDirectory, mode, conflictStrategy, deleteAfterExtract })
     }),
 
-  getDeleteSummary: (itemIds: string[]) =>
+  getDeleteSummary: (itemIds: string[], signal?: AbortSignal) =>
     requestJson<DeleteSummaryResponse>('/api/operations/delete/summary', {
       method: 'POST',
-      body: JSON.stringify({ itemIds })
+      body: JSON.stringify({ itemIds }),
+      signal
     }),
 
   deleteItems: (itemIds: string[]) =>
@@ -154,7 +180,7 @@ export const api = {
       body: JSON.stringify({ itemIds })
     }),
 
-  getPresets: () => requestJson<PresetDefinition[]>('/api/presets'),
+  getPresets: (signal?: AbortSignal) => requestJson<PresetDefinition[]>('/api/presets', { signal }),
 
   createPreset: (name: string, description: string, filter: ItemFilter, sort: SortCriterion[]) =>
     requestJson<PresetDefinition>('/api/presets', {
@@ -188,25 +214,19 @@ export const api = {
     const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
     const filename = match ? decodeURIComponent(match[1]) : `recycle_bin_export.${format}`;
 
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, filename);
   },
 
-  queryAuditLogs: (req: AuditQueryRequest) =>
+  queryAuditLogs: (req: AuditQueryRequest, signal?: AbortSignal) =>
     requestJson<AuditQueryResponse>('/api/audit/query', {
       method: 'POST',
-      body: JSON.stringify(req)
+      body: JSON.stringify(req),
+      signal
     }),
 
-  getAuditDetail: (auditId: string, search?: string) => {
+  getAuditDetail: (auditId: string, search?: string, signal?: AbortSignal) => {
     const q = search?.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';
-    return requestJson<AuditRecordDetailResponse>(`/api/audit/${encodeURIComponent(auditId)}${q}`);
+    return requestJson<AuditRecordDetailResponse>(`/api/audit/${encodeURIComponent(auditId)}${q}`, { signal });
   },
 
   exportAuditRecord: async (auditId: string, format: 'json' | 'csv') => {
@@ -222,13 +242,6 @@ export const api = {
     const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
     const filename = match ? decodeURIComponent(match[1]) : `audit_${auditId}.${format}`;
 
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, filename);
   }
 };

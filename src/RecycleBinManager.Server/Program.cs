@@ -184,7 +184,7 @@ api.MapPost("/stats", (ItemQueryRequest? request, RecycleBinScanner scanner) =>
     {
         var snap = scanner.GetOrScanSnapshot();
         var items = request?.Filter is not null
-            ? ItemQueryEngine.FilterAndSort(snap.Items, request.Filter, null)
+            ? ItemQueryEngine.Filter(snap.Items, request.Filter)
             : snap.Items;
         var stats = ItemQueryEngine.ComputeStats(items);
         return Results.Ok(stats);
@@ -195,7 +195,7 @@ api.MapPost("/stats", (ItemQueryRequest? request, RecycleBinScanner scanner) =>
     }
 });
 
-api.MapPost("/export", (ExportRequest request, RecycleBinScanner scanner) =>
+api.MapPost("/export", (ExportRequest request, RecycleBinScanner scanner, CancellationToken ct) =>
 {
     try
     {
@@ -205,12 +205,16 @@ api.MapPost("/export", (ExportRequest request, RecycleBinScanner scanner) =>
 
         if (string.Equals(request.Format, "json", StringComparison.OrdinalIgnoreCase))
         {
-            var jsonBytes = ItemQueryEngine.ExportJson(matched);
-            return Results.File(jsonBytes, "application/json; charset=utf-8", $"recycle_bin_export_{stamp}.json");
+            return Results.Stream(
+                stream => ItemQueryEngine.WriteJsonToStreamAsync(matched, stream, ct),
+                contentType: "application/json; charset=utf-8",
+                fileDownloadName: $"recycle_bin_export_{stamp}.json");
         }
 
-        var csvBytes = ItemQueryEngine.ExportCsv(matched);
-        return Results.File(csvBytes, "text/csv; charset=utf-8", $"recycle_bin_export_{stamp}.csv");
+        return Results.Stream(
+            stream => ItemQueryEngine.WriteCsvToStreamAsync(matched, stream, ct),
+            contentType: "text/csv; charset=utf-8",
+            fileDownloadName: $"recycle_bin_export_{stamp}.csv");
     }
     catch (QueryValidationException ex)
     {

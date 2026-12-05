@@ -643,6 +643,152 @@ public class AuditLogTests
         }
     }
 
+    [Fact]
+    public async Task StreamingSearchAndExport_MatchPathSubstringsFileIdsEscapedNamesAndMultiMonthHistory()
+    {
+        using var ws = new TempTestWorkspace();
+        var auditDir = Path.Combine(ws.RootDir, "audit_stream_check");
+
+        using (var store = new AuditLogStore(new AuditStoreOptions
+        {
+            RootDirectory = auditDir,
+            RecentRingBufferCapacity = 2,
+            AutoFlushIntervalMs = 0
+        }))
+        {
+            var jan = new DateTimeOffset(2026, 1, 10, 8, 0, 0, TimeSpan.Zero);
+            var feb = new DateTimeOffset(2026, 2, 15, 8, 0, 0, TimeSpan.Zero);
+            var mar = new DateTimeOffset(2026, 3, 20, 8, 0, 0, TimeSpan.Zero);
+
+            // Older January record pushed out of RecentRingBuffer (capacity 2)
+            var janId = AuditLogStore.GenerateAuditId(jan);
+            var janDetail = new AuditRecordDetail
+            {
+                Summary = new AuditRecordSummary
+                {
+                    AuditId = janId,
+                    OperationType = AuditOperationType.Delete,
+                    Status = AuditRecordStatus.Succeeded,
+                    StartedAtUtc = jan,
+                    CompletedAtUtc = jan,
+                    ActorUser = @"TEST\User",
+                    RequestedCount = 1,
+                    SucceededCount = 1,
+                    TotalNodeCount = 2,
+                    TotalFileCount = 1,
+                    TotalDirectoryCount = 1,
+                    TotalSizeBytes = 512,
+                    SamplePaths = [@"C:\Legacy\RootDir"]
+                },
+                Roots =
+                [
+                    new AuditTreeNode
+                    {
+                        Name = @"C:\Legacy\RootDir",
+                        NodeKind = AuditNodeKind.Prefix,
+                        SizeBytes = 512,
+                        Children =
+                        [
+                            new AuditTreeNode
+                            {
+                                Name = "子目录",
+                                NodeKind = AuditNodeKind.Directory,
+                                IsOperationTarget = true,
+                                SizeBytes = 512,
+                                RecycleKey = "RK_JAN_99",
+                                ResultStatus = "succeeded",
+                                Children =
+                                [
+                                    new AuditTreeNode
+                                    {
+                                        Name = "report, \"2026\"_中文.txt",
+                                        NodeKind = AuditNodeKind.File,
+                                        SizeBytes = 512,
+                                        NativeIdentity = new NativeFileIdentity
+                                        {
+                                            Kind = "file_id_128",
+                                            VolumeSerialNumber = "AABBCCDD11223344",
+                                            FileId = "DEAD0000BEEF1234567890ABCDEF0001"
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            };
+
+            store.Record(janDetail, flushImmediately: true);
+            store.Record(MakeSyntheticDetail("feb_rec", 2, feb), flushImmediately: true);
+            store.Record(MakeSyntheticDetail("mar_rec", 2, mar), flushImmediately: true);
+
+            // 1. Streaming search across joined prefix + child path + escaped quote + Chinese chars
+            var byJoinedPath = store.Query(new AuditQueryRequest { Search = @"子目录\report, ""2026""_中文.txt" });
+            Assert.Equal(1, byJoinedPath.TotalCount);
+            Assert.Equal(janId, byJoinedPath.Items[0].AuditId);
+
+            // 2. Streaming search by NativeIdentity.FileId on older-month record outside ring buffer
+            var byFileId = store.Query(new AuditQueryRequest { Search = "dead0000beef1234" });
+            Assert.Equal(1, byFileId.TotalCount);
+            Assert.Equal(janId, byFileId.Items[0].AuditId);
+
+            // 3. Streaming search by RecycleKey
+            var byKey = store.Query(new AuditQueryRequest { Search = "rk_jan_99" });
+            Assert.Equal(1, byKey.TotalCount);
+            Assert.Equal(janId, byKey.Items[0].AuditId);
+
+            // 4. Streaming CSV and JSON exports match sync ExportCsv/ExportJson byte-for-byte
+            var syncCsv = store.ExportCsv(janId)!;
+            using var asyncCsv = new MemoryStream();
+            Assert.True(await store.TryExportCsvToStreamAsync(janId, () => asyncCsv));
+            Assert.Equal(syncCsv, asyncCsv.ToArray());
+            var csvText = Encoding.UTF8.GetString(syncCsv, 3, syncCsv.Length - 3);
+            Assert.Contains("\"C:\\Legacy\\RootDir\\子目录\\report, \"\"2026\"\"_中文.txt\"", csvText);
+
+            var syncJson = store.ExportJson(janId)!;
+            using var asyncJson = new MemoryStream();
+            Assert.True(await store.TryExportJsonToStreamAsync(janId, () => asyncJson));
+            Assert.Equal(syncJson, asyncJson.ToArray());
+        }
+
+        // 5. Reopen store with bounded capacity = 2 -> preloads only newest 2 while GetDetail still finds January record
+        using var reopened = new AuditLogStore(new AuditStoreOptions
+        {
+            RootDirectory = auditDir,
+            RecentRingBufferCapacity = 2,
+            AutoFlushIntervalMs = 0
+        });
+        Assert.Equal(2, reopened.RecentRingBufferCount);
+        var all = reopened.Query(new AuditQueryRequest { PageSize = 10 });
+        Assert.Equal(3, all.TotalCount);
+        var oldestId = all.Items[^1].AuditId;
+        var oldestDetail = reopened.GetDetail(oldestId);
+        Assert.NotNull(oldestDetail);
+        Assert.Equal(1, oldestDetail!.Summary.TotalFileCount);
+    }
+
+    [Fact]
+    public void MeasureDirectory_CountsHiddenFilesAndSkipsJunctionsWithoutTraversing()
+    {
+        using var ws = new TempTestWorkspace();
+        var externalDir = Path.Combine(ws.RootDir, "External");
+        Directory.CreateDirectory(externalDir);
+        File.WriteAllBytes(Path.Combine(externalDir, "huge_external.bin"), new byte[10_000]);
+
+        var targetDir = Path.Combine(ws.RootDir, "Measured");
+        Directory.CreateDirectory(Path.Combine(targetDir, "sub"));
+        var hiddenFile = Path.Combine(targetDir, "hidden.dat");
+        File.WriteAllBytes(hiddenFile, new byte[256]);
+        File.SetAttributes(hiddenFile, FileAttributes.Hidden | FileAttributes.System);
+        File.WriteAllBytes(Path.Combine(targetDir, "sub", "normal.dat"), new byte[512]);
+        TempTestWorkspace.CreateJunction(Path.Combine(targetDir, "junc"), externalDir);
+
+        var (totalBytes, childCount, reparseSkipped) = PathSafety.MeasureDirectory(targetDir);
+        Assert.Equal(256 + 512, totalBytes);
+        Assert.Equal(3, childCount); // hidden.dat, sub, sub\normal.dat
+        Assert.Equal(1, reparseSkipped); // junc
+    }
+
     private static AuditRecordDetail MakeSyntheticDetail(string tag, int nodeCount, DateTimeOffset ts)
     {
         var targets = new List<CapturedAuditTarget>();

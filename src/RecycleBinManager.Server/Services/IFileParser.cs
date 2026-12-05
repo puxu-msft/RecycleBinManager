@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 using RecycleBinManager.Server.Models;
 
@@ -11,13 +13,62 @@ public static class IFileParser
     private const int V1MinimumBytes = HeaderAndFixedMetadataBytes + V1FixedPathBytes; // 544 bytes
     private const int V2HeaderBytes = 28;               // 24 + 4-byte path length
     private const int MaxReasonablePathChars = 32768;
+    private const int StackReadThreshold = 1024;
+    private const int MaxIFileBytes = 256 * 1024;       // Safe upper bound well above max valid v2 (~64 KB)
 
     public static NativeIFileMetadata ParseFile(string filePath)
+        => ParseLongPathFile(PathSafety.ToLongPath(filePath));
+
+    internal static NativeIFileMetadata ParseLongPathFile(string longPath)
     {
         try
         {
-            var bytes = File.ReadAllBytes(PathSafety.ToLongPath(filePath));
-            return ParseBytes(bytes);
+            using var handle = File.OpenHandle(
+                longPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                FileOptions.SequentialScan);
+
+            long rawLength = RandomAccess.GetLength(handle);
+            if (rawLength > MaxIFileBytes)
+            {
+                Span<byte> headerBuf = stackalloc byte[V2HeaderBytes];
+                int headerRead = ReadAll(handle, headerBuf);
+                long rawHeader = headerRead >= 8 ? BinaryPrimitives.ReadInt64LittleEndian(headerBuf[..8]) : 0;
+                return new NativeIFileMetadata
+                {
+                    Version = rawHeader is 1 or 2 ? (int)rawHeader : null,
+                    RawHeader = rawHeader,
+                    FileByteLength = rawLength > int.MaxValue ? int.MaxValue : (int)rawLength,
+                    IsValid = false,
+                    ParseError = $"$I 文件体积异常过大（{rawLength} 字节，超出解析上限 {MaxIFileBytes} 字节）。"
+                };
+            }
+
+            int len = (int)rawLength;
+            if (len == 0)
+            {
+                return ParseBytes(ReadOnlySpan<byte>.Empty);
+            }
+
+            if (len <= StackReadThreshold)
+            {
+                Span<byte> stackBuf = stackalloc byte[len];
+                int read = ReadAll(handle, stackBuf);
+                return ParseBytes(stackBuf[..read]);
+            }
+
+            byte[] rented = ArrayPool<byte>.Shared.Rent(len);
+            try
+            {
+                int read = ReadAll(handle, rented.AsSpan(0, len));
+                return ParseBytes(rented.AsSpan(0, read));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
         }
         catch (Exception ex)
         {
@@ -27,6 +78,18 @@ public static class IFileParser
                 ParseError = $"读取 $I 文件失败: {ex.Message}"
             };
         }
+    }
+
+    private static int ReadAll(Microsoft.Win32.SafeHandles.SafeFileHandle handle, Span<byte> buffer)
+    {
+        int totalRead = 0;
+        while (totalRead < buffer.Length)
+        {
+            int n = RandomAccess.Read(handle, buffer[totalRead..], totalRead);
+            if (n == 0) break;
+            totalRead += n;
+        }
+        return totalRead;
     }
 
     public static NativeIFileMetadata ParseBytes(ReadOnlySpan<byte> data)
@@ -222,9 +285,19 @@ public static class IFileParser
 
     private static string DecodeNullTerminatedUtf16Le(ReadOnlySpan<byte> bytes)
     {
-        int evenLen = bytes.Length - (bytes.Length % 2);
+        int evenLen = bytes.Length & ~1;
+        if (evenLen == 0) return string.Empty;
+
+        if (BitConverter.IsLittleEndian)
+        {
+            var chars = MemoryMarshal.Cast<byte, char>(bytes[..evenLen]);
+            int nullIdx = chars.IndexOf('\0');
+            var slice = nullIdx >= 0 ? chars[..nullIdx] : chars;
+            return slice.IsEmpty ? string.Empty : new string(slice);
+        }
+
         var raw = Encoding.Unicode.GetString(bytes[..evenLen]);
-        int nullIdx = raw.IndexOf('\0');
-        return nullIdx >= 0 ? raw[..nullIdx] : raw;
+        int idx = raw.IndexOf('\0');
+        return idx >= 0 ? raw[..idx] : raw;
     }
 }

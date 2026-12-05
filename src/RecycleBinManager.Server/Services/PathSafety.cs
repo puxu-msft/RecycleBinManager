@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.IO.Enumeration;
 
 namespace RecycleBinManager.Server.Services;
 
@@ -6,6 +7,20 @@ public static class PathSafety
 {
     private const string ExtendedLengthPrefix = @"\\?\";
     private const string ExtendedUncPrefix = @"\\?\UNC\";
+
+    private static readonly EnumerationOptions AllEntriesStrictOptions = new()
+    {
+        AttributesToSkip = 0,
+        IgnoreInaccessible = false,
+        RecurseSubdirectories = false
+    };
+
+    private static readonly EnumerationOptions AllEntriesIgnoreInaccessibleOptions = new()
+    {
+        AttributesToSkip = 0,
+        IgnoreInaccessible = true,
+        RecurseSubdirectories = false
+    };
 
     public static string StripLongPathPrefix(string path)
     {
@@ -61,14 +76,19 @@ public static class PathSafety
             var normRoot = Path.GetFullPath(StripLongPathPrefix(allowedRoot))
                 .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
-            var rootPrefix = normRoot + Path.DirectorySeparatorChar;
-            return normCandidate.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)
-                && normCandidate.Length > rootPrefix.Length;
+            return IsStrictlyUnderNormalizedRoot(normCandidate, normRoot);
         }
         catch
         {
             return false;
         }
+    }
+
+    private static bool IsStrictlyUnderNormalizedRoot(string normCandidate, string normRoot)
+    {
+        return normCandidate.Length > normRoot.Length + 1
+            && normCandidate[normRoot.Length] == Path.DirectorySeparatorChar
+            && normCandidate.StartsWith(normRoot, StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool IsInsideVolumeRecycleBin(string candidatePath, string volumeRoot)
@@ -116,7 +136,9 @@ public static class PathSafety
             }
 
             current = Path.Combine(current, seg);
-            if (!IsStrictlyUnderDirectory(current, cleanRoot))
+            var normCurrent = Path.GetFullPath(current)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (!IsStrictlyUnderNormalizedRoot(normCurrent, cleanRoot))
                 throw new RecycleBinSecurityException("解析后的路径超出允许范围。");
         }
 
@@ -173,6 +195,11 @@ public static class PathSafety
             return;
         }
 
+        SafeDeleteLongPath(longPath, attr);
+    }
+
+    private static void SafeDeleteLongPath(string longPath, FileAttributes attr)
+    {
         if (attr.HasFlag(FileAttributes.ReparsePoint))
         {
             if (attr.HasFlag(FileAttributes.Directory))
@@ -188,9 +215,43 @@ public static class PathSafety
 
         if (attr.HasFlag(FileAttributes.Directory))
         {
-            foreach (var entry in Directory.EnumerateFileSystemEntries(longPath))
+            List<(string Path, FileAttributes Attr)>? subDirs = null;
+
+            var enumerable = new FileSystemEnumerable<(string Path, FileAttributes Attr)>(
+                longPath,
+                static (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.Attributes),
+                AllEntriesStrictOptions);
+
+            foreach (var child in enumerable)
             {
-                SafeDelete(entry);
+                if (child.Attr.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    if (child.Attr.HasFlag(FileAttributes.Directory))
+                    {
+                        Directory.Delete(child.Path, recursive: false);
+                    }
+                    else
+                    {
+                        File.Delete(child.Path);
+                    }
+                }
+                else if (child.Attr.HasFlag(FileAttributes.Directory))
+                {
+                    subDirs ??= [];
+                    subDirs.Add(child);
+                }
+                else
+                {
+                    DeleteSingleFileLongPath(child.Path, child.Attr);
+                }
+            }
+
+            if (subDirs is not null)
+            {
+                foreach (var sub in subDirs)
+                {
+                    SafeDeleteLongPath(sub.Path, sub.Attr);
+                }
             }
 
             if (attr.HasFlag(FileAttributes.ReadOnly) || attr.HasFlag(FileAttributes.System) || attr.HasFlag(FileAttributes.Hidden))
@@ -209,20 +270,25 @@ public static class PathSafety
         }
         else
         {
-            if (attr.HasFlag(FileAttributes.ReadOnly))
-            {
-                try
-                {
-                    File.SetAttributes(longPath, FileAttributes.Normal);
-                }
-                catch
-                {
-                    // Best effort
-                }
-            }
-
-            File.Delete(longPath);
+            DeleteSingleFileLongPath(longPath, attr);
         }
+    }
+
+    private static void DeleteSingleFileLongPath(string longPath, FileAttributes attr)
+    {
+        if (attr.HasFlag(FileAttributes.ReadOnly))
+        {
+            try
+            {
+                File.SetAttributes(longPath, FileAttributes.Normal);
+            }
+            catch
+            {
+                // Best effort
+            }
+        }
+
+        File.Delete(longPath);
     }
 
     /// <summary>
@@ -353,43 +419,42 @@ public static class PathSafety
         while (stack.Count > 0)
         {
             var current = stack.Pop();
-            IEnumerable<string> entries;
             try
             {
-                entries = Directory.EnumerateFileSystemEntries(current);
+                // Enumerate via FileSystemEnumerable to read attributes and file size straight from
+                // directory find records without per-file GetFileAttributes / FileInfo allocations.
+                var enumerable = new FileSystemEnumerable<string?>(
+                    current,
+                    (ref FileSystemEntry entry) =>
+                    {
+                        if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                        {
+                            reparseSkipped++;
+                            return null;
+                        }
+
+                        childCount++;
+                        if (entry.IsDirectory)
+                        {
+                            return entry.ToFullPath();
+                        }
+
+                        totalBytes += entry.Length;
+                        return null;
+                    },
+                    AllEntriesIgnoreInaccessibleOptions);
+
+                foreach (var subDir in enumerable)
+                {
+                    if (subDir is not null)
+                    {
+                        stack.Push(subDir);
+                    }
+                }
             }
             catch
             {
-                continue;
-            }
-
-            foreach (var entry in entries)
-            {
-                if (!TryGetAttributes(entry, out var attr))
-                    continue;
-
-                if (attr.HasFlag(FileAttributes.ReparsePoint))
-                {
-                    reparseSkipped++;
-                    continue;
-                }
-
-                childCount++;
-                if (attr.HasFlag(FileAttributes.Directory))
-                {
-                    stack.Push(entry);
-                }
-                else
-                {
-                    try
-                    {
-                        totalBytes += new FileInfo(entry).Length;
-                    }
-                    catch
-                    {
-                        // Ignore unreadable file during measurement
-                    }
-                }
+                // Ignore unreadable directory during measurement
             }
         }
 

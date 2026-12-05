@@ -1,4 +1,4 @@
-import { useState, type RefObject } from 'react';
+import { memo, useState, type RefObject } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -35,7 +35,7 @@ const SIZE_UNITS = [
   { label: 'GB', mult: 1024 * 1024 * 1024 }
 ];
 
-export function FilterSortBar({
+export const FilterSortBar = memo(function FilterSortBar({
   filter,
   sort,
   searchError,
@@ -449,4 +449,4 @@ export function FilterSortBar({
       </div>
     </div>
   );
-}
+});

@@ -1,4 +1,4 @@
-import type { MouseEvent } from 'react';
+import { memo, useMemo, type MouseEvent } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -29,7 +29,122 @@ interface ItemsTableProps {
   onChangePageSize: (size: number) => void;
 }
 
-export function ItemsTable({
+interface ItemRowProps {
+  item: RecycleItem;
+  idx: number;
+  isSelected: boolean;
+  isInspected: boolean;
+  onToggleRowSelect: (itemId: string, idx: number, shiftKey: boolean) => void;
+  onInspectItem: (item: RecycleItem) => void;
+}
+
+const NOOP = () => {};
+
+const ItemRow = memo(function ItemRow({
+  item,
+  idx,
+  isSelected,
+  isInspected,
+  onToggleRowSelect,
+  onInspectItem
+}: ItemRowProps) {
+  const formattedDeletedAt = useMemo(() => formatDateTime(item.deletedAtUtc), [item.deletedAtUtc]);
+  const relativeDeletedAge = useMemo(() => formatRelativeAge(item.deletedAtUtc), [item.deletedAtUtc]);
+  const formattedSize = useMemo(
+    () => formatBytes(item.actualDiskSizeBytes ?? item.sizeBytes),
+    [item.actualDiskSizeBytes, item.sizeBytes]
+  );
+
+  return (
+    <tr
+      className={`${isSelected ? 'selected' : ''} ${isInspected ? 'inspected' : ''}`}
+      onClick={(e) => {
+        if (e.shiftKey) {
+          onToggleRowSelect(item.id, idx, true);
+        } else {
+          onInspectItem(item);
+        }
+      }}
+    >
+      <td
+        style={{ textAlign: 'center' }}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleRowSelect(item.id, idx, e.shiftKey);
+        }}
+      >
+        <input
+          type="checkbox"
+          checked={isSelected}
+          onChange={NOOP}
+          aria-label={`选择 ${item.originalName}`}
+        />
+      </td>
+      <td title={item.originalPath || item.originalName}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
+          {item.entryType === 'directory' ? (
+            <Folder size={14} color="#fbbf24" style={{ flexShrink: 0 }} />
+          ) : item.entryType === 'file' ? (
+            <File size={14} color="#94a3b8" style={{ flexShrink: 0 }} />
+          ) : (
+            <HelpCircle size={14} color="#6c798a" style={{ flexShrink: 0 }} />
+          )}
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', fontWeight: 500 }}>
+            {item.originalName || `$R${item.recycleKey}`}
+          </span>
+          {item.isReparsePoint && (
+            <span title="重解析点 / 符号链接 / Junction" style={{ flexShrink: 0 }}>
+              <Link2 size={12} color="#c084fc" />
+            </span>
+          )}
+        </span>
+      </td>
+      <td>
+        <span className={`badge badge-${item.healthStatus}`} title={item.nativeMetadata?.parseError ?? ''}>
+          {healthLabel(item.healthStatus)}
+        </span>
+      </td>
+      <td className="mono" style={{ textAlign: 'right' }} title={`${item.sizeBytes.toLocaleString()} 字节`}>
+        {formattedSize}
+      </td>
+      <td
+        className="mono"
+        style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
+        title={relativeDeletedAge}
+      >
+        {formattedDeletedAt}
+      </td>
+      <td>
+        <span className="mono" style={{ fontWeight: 600 }}>
+          {item.volumeRoot.replace(/\\$/, '')}
+        </span>{' '}
+        <span className="fs-tag">{item.fileSystem || '?'}</span>
+      </td>
+      <td title={item.isSidResolved ? `${item.accountName}\n${item.sid}` : `未解析 SID: ${item.sid}`}>
+        {item.isSidResolved ? (
+          <span>{item.accountName}</span>
+        ) : (
+          <span className="mono" style={{ color: '#fbbf24', fontSize: 11.5 }}>
+            {item.sid}
+          </span>
+        )}
+      </td>
+      <td
+        className="mono"
+        style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
+        title={item.originalPath || '(无原始路径元数据)'}
+      >
+        {item.originalDirectory || item.originalPath || '-'}
+      </td>
+      <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+        {item.iFileVersion ? `v${item.iFileVersion} · ` : ''}
+        {item.recycleKey}
+      </td>
+    </tr>
+  );
+});
+
+export const ItemsTable = memo(function ItemsTable({
   items,
   loading,
   selectedIds,
@@ -46,16 +161,26 @@ export function ItemsTable({
   onChangePage,
   onChangePageSize
 }: ItemsTableProps) {
-  const allPageSelected = items.length > 0 && items.every((i) => selectedIds.has(i.id));
+  const allPageSelected = useMemo(
+    () => items.length > 0 && items.every((i) => selectedIds.has(i.id)),
+    [items, selectedIds]
+  );
+
+  const sortMap = useMemo(() => {
+    const map = new Map<string, { idx: number; direction: SortCriterion['direction'] }>();
+    sort.forEach((s, idx) => {
+      map.set(s.field.toLowerCase(), { idx, direction: s.direction });
+    });
+    return map;
+  }, [sort]);
 
   const renderSortIndicator = (field: string) => {
-    const idx = sort.findIndex((s) => s.field.toLowerCase() === field.toLowerCase());
-    if (idx < 0) return null;
-    const crit = sort[idx];
+    const hit = sortMap.get(field.toLowerCase());
+    if (!hit) return null;
     return (
       <span style={{ display: 'inline-flex', alignItems: 'center', marginLeft: 3, color: '#60a5fa' }}>
-        {crit.direction === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />}
-        {sort.length > 1 && <span style={{ fontSize: 9 }}>{idx + 1}</span>}
+        {hit.direction === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />}
+        {sort.length > 1 && <span style={{ fontSize: 9 }}>{hit.idx + 1}</span>}
       </span>
     );
   };
@@ -115,98 +240,17 @@ export function ItemsTable({
                 </td>
               </tr>
             ) : (
-              items.map((item, idx) => {
-                const isSelected = selectedIds.has(item.id);
-                const isInspected = inspectedId === item.id;
-                return (
-                  <tr
-                    key={item.id}
-                    className={`${isSelected ? 'selected' : ''} ${isInspected ? 'inspected' : ''}`}
-                    onClick={(e) => {
-                      if (e.shiftKey) {
-                        onToggleRowSelect(item.id, idx, true);
-                      } else {
-                        onInspectItem(item);
-                      }
-                    }}
-                  >
-                    <td
-                      style={{ textAlign: 'center' }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleRowSelect(item.id, idx, e.shiftKey);
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isSelected}
-                        onChange={() => {}}
-                        aria-label={`选择 ${item.originalName}`}
-                      />
-                    </td>
-                    <td title={item.originalPath || item.originalName}>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
-                        {item.entryType === 'directory' ? (
-                          <Folder size={14} color="#fbbf24" style={{ flexShrink: 0 }} />
-                        ) : item.entryType === 'file' ? (
-                          <File size={14} color="#94a3b8" style={{ flexShrink: 0 }} />
-                        ) : (
-                          <HelpCircle size={14} color="#6c798a" style={{ flexShrink: 0 }} />
-                        )}
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', fontWeight: 500 }}>
-                          {item.originalName || `$R${item.recycleKey}`}
-                        </span>
-                        {item.isReparsePoint && (
-                          <span title="重解析点 / 符号链接 / Junction" style={{ flexShrink: 0 }}>
-                            <Link2 size={12} color="#c084fc" />
-                          </span>
-                        )}
-                      </span>
-                    </td>
-                    <td>
-                      <span className={`badge badge-${item.healthStatus}`} title={item.nativeMetadata?.parseError ?? ''}>
-                        {healthLabel(item.healthStatus)}
-                      </span>
-                    </td>
-                    <td className="mono" style={{ textAlign: 'right' }} title={`${item.sizeBytes.toLocaleString()} 字节`}>
-                      {formatBytes(item.actualDiskSizeBytes ?? item.sizeBytes)}
-                    </td>
-                    <td
-                      className="mono"
-                      style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
-                      title={formatRelativeAge(item.deletedAtUtc)}
-                    >
-                      {formatDateTime(item.deletedAtUtc)}
-                    </td>
-                    <td>
-                      <span className="mono" style={{ fontWeight: 600 }}>
-                        {item.volumeRoot.replace(/\\$/, '')}
-                      </span>{' '}
-                      <span className="fs-tag">{item.fileSystem || '?'}</span>
-                    </td>
-                    <td title={item.isSidResolved ? `${item.accountName}\n${item.sid}` : `未解析 SID: ${item.sid}`}>
-                      {item.isSidResolved ? (
-                        <span>{item.accountName}</span>
-                      ) : (
-                        <span className="mono" style={{ color: '#fbbf24', fontSize: 11.5 }}>
-                          {item.sid}
-                        </span>
-                      )}
-                    </td>
-                    <td
-                      className="mono"
-                      style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}
-                      title={item.originalPath || '(无原始路径元数据)'}
-                    >
-                      {item.originalDirectory || item.originalPath || '-'}
-                    </td>
-                    <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      {item.iFileVersion ? `v${item.iFileVersion} · ` : ''}
-                      {item.recycleKey}
-                    </td>
-                  </tr>
-                );
-              })
+              items.map((item, idx) => (
+                <ItemRow
+                  key={item.id}
+                  item={item}
+                  idx={idx}
+                  isSelected={selectedIds.has(item.id)}
+                  isInspected={inspectedId === item.id}
+                  onToggleRowSelect={onToggleRowSelect}
+                  onInspectItem={onInspectItem}
+                />
+              ))
             )}
           </tbody>
         </table>
@@ -247,4 +291,4 @@ export function ItemsTable({
       </div>
     </>
   );
-}
+});

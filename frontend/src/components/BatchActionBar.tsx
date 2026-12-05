@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   CheckSquare,
   Download,
@@ -26,7 +27,7 @@ interface BatchActionBarProps {
   onExport: (format: 'csv' | 'json') => void;
 }
 
-export function BatchActionBar({
+export const BatchActionBar = memo(function BatchActionBar({
   selectedCount,
   selectedBytesEstimate,
   pageItemCount,
@@ -139,4 +140,4 @@ export function BatchActionBar({
       </div>
     </div>
   );
-}
+});

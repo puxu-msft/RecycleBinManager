@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.IO.Enumeration;
+using System.Runtime.InteropServices;
 using System.Text;
 using RecycleBinManager.Server.Models;
 
@@ -7,6 +10,13 @@ public sealed class RecycleBinOperations
 {
     private const int MaxTextPreviewBytes = 256 * 1024; // 256 KB
     private const long MaxImagePreviewBytes = 25L * 1024 * 1024; // 25 MB
+    private static readonly SearchValues<char> InvalidFileNameChars = SearchValues.Create(Path.GetInvalidFileNameChars());
+    private static readonly EnumerationOptions BrowseEnumerationOptions = new()
+    {
+        AttributesToSkip = 0,
+        IgnoreInaccessible = false,
+        RecurseSubdirectories = false
+    };
 
     // Strictly safe raster image MIME types (NEVER include image/svg+xml or text/html!)
     private static readonly Dictionary<string, string> SafeRasterImageMimeTypes = new(StringComparer.OrdinalIgnoreCase)
@@ -60,12 +70,20 @@ public sealed class RecycleBinOperations
     public RestorePrecheckResponse PrecheckRestore(RestorePrecheckRequest request)
     {
         var snapshot = _scanner.GetOrScanSnapshot();
-        var items = new List<RestorePrecheckItem>();
+        var items = new List<RestorePrecheckItem>(request.ItemIds.Count);
+        var seen = new HashSet<string>(request.ItemIds.Count, StringComparer.Ordinal);
+        int restorableCount = 0;
+        int conflictCount = 0;
+        int missingParentCount = 0;
+        int unrestorableCount = 0;
 
-        foreach (var id in request.ItemIds.Distinct(StringComparer.Ordinal))
+        foreach (var id in request.ItemIds)
         {
+            if (!seen.Add(id)) continue;
+
             if (!snapshot.ItemsById.TryGetValue(id, out var item))
             {
+                unrestorableCount++;
                 items.Add(new RestorePrecheckItem
                 {
                     ItemId = id,
@@ -85,6 +103,7 @@ public sealed class RecycleBinOperations
                     _ => "缺少有效的 $R 数据或原始路径。"
                 };
 
+                unrestorableCount++;
                 items.Add(new RestorePrecheckItem
                 {
                     ItemId = item.Id,
@@ -100,6 +119,7 @@ public sealed class RecycleBinOperations
 
             if (!PathSafety.PathExists(item.RFilePath!))
             {
+                unrestorableCount++;
                 items.Add(new RestorePrecheckItem
                 {
                     ItemId = item.Id,
@@ -116,6 +136,10 @@ public sealed class RecycleBinOperations
             bool targetExists = PathSafety.PathExists(item.OriginalPath);
             var parentDir = Path.GetDirectoryName(PathSafety.StripLongPathPrefix(item.OriginalPath));
             bool parentMissing = !string.IsNullOrEmpty(parentDir) && !Directory.Exists(PathSafety.ToLongPath(parentDir));
+
+            restorableCount++;
+            if (targetExists) conflictCount++;
+            if (parentMissing) missingParentCount++;
 
             items.Add(new RestorePrecheckItem
             {
@@ -136,10 +160,10 @@ public sealed class RecycleBinOperations
         return new RestorePrecheckResponse
         {
             Items = items,
-            RestorableCount = items.Count(i => i.CanRestore),
-            ConflictCount = items.Count(i => i.CanRestore && i.TargetExists),
-            MissingParentCount = items.Count(i => i.CanRestore && i.ParentDirectoryMissing),
-            UnrestorableCount = items.Count(i => !i.CanRestore)
+            RestorableCount = restorableCount,
+            ConflictCount = conflictCount,
+            MissingParentCount = missingParentCount,
+            UnrestorableCount = unrestorableCount
         };
     }
 
@@ -440,31 +464,54 @@ public sealed class RecycleBinOperations
     public DeleteSummaryResponse GetDeleteSummary(DeleteSummaryRequest request)
     {
         var snapshot = _scanner.GetOrScanSnapshot();
-        var items = request.ItemIds
-            .Distinct(StringComparer.Ordinal)
-            .Where(id => snapshot.ItemsById.ContainsKey(id))
-            .Select(id => snapshot.ItemsById[id])
-            .ToList();
+        var seen = new HashSet<string>(request.ItemIds.Count, StringComparer.Ordinal);
+        var volMap = new Dictionary<string, (string Key, string FileSystem, int Count, long Size)>(StringComparer.OrdinalIgnoreCase);
 
-        var byVolume = items
-            .GroupBy(i => i.VolumeRoot, StringComparer.OrdinalIgnoreCase)
-            .Select(g => new StatBucket
+        int totalCount = 0;
+        long totalSizeBytes = 0;
+        int directoryCount = 0;
+        int orphanCount = 0;
+
+        foreach (var id in request.ItemIds)
+        {
+            if (!seen.Add(id) || !snapshot.ItemsById.TryGetValue(id, out var item))
+                continue;
+
+            totalCount++;
+            totalSizeBytes += item.SizeBytes;
+            if (item.EntryType == EntryType.Directory) directoryCount++;
+            if (item.HealthStatus != ItemHealthStatus.Normal) orphanCount++;
+
+            ref var acc = ref CollectionsMarshal.GetValueRefOrAddDefault(volMap, item.VolumeRoot, out bool exists);
+            if (!exists)
             {
-                Key = g.Key,
-                Label = g.Key.TrimEnd('\\'),
-                SubLabel = g.First().FileSystem,
-                Count = g.Count(),
-                SizeBytes = g.Sum(x => x.SizeBytes)
-            })
-            .OrderByDescending(b => b.SizeBytes)
-            .ToList();
+                acc.Key = item.VolumeRoot;
+                acc.FileSystem = item.FileSystem;
+            }
+            acc.Count++;
+            acc.Size += item.SizeBytes;
+        }
+
+        var byVolume = new List<StatBucket>(volMap.Count);
+        foreach (var v in volMap.Values)
+        {
+            byVolume.Add(new StatBucket
+            {
+                Key = v.Key,
+                Label = v.Key.TrimEnd('\\'),
+                SubLabel = v.FileSystem,
+                Count = v.Count,
+                SizeBytes = v.Size
+            });
+        }
+        byVolume.Sort(static (a, b) => b.SizeBytes.CompareTo(a.SizeBytes));
 
         return new DeleteSummaryResponse
         {
-            TotalCount = items.Count,
-            TotalSizeBytes = items.Sum(i => i.SizeBytes),
-            DirectoryCount = items.Count(i => i.EntryType == EntryType.Directory),
-            OrphanCount = items.Count(i => i.HealthStatus != ItemHealthStatus.Normal),
+            TotalCount = totalCount,
+            TotalSizeBytes = totalSizeBytes,
+            DirectoryCount = directoryCount,
+            OrphanCount = orphanCount,
             ByVolume = byVolume
         };
     }
@@ -608,73 +655,60 @@ public sealed class RecycleBinOperations
 
         var cleanRoot = Path.GetFullPath(PathSafety.StripLongPathPrefix(item.RFilePath))
             .TrimEnd(Path.DirectorySeparatorChar);
-        var entries = new List<DirectoryEntryItem>();
-
-        foreach (var rawChild in Directory.EnumerateFileSystemEntries(longResolved))
-        {
-            var cleanChild = PathSafety.StripLongPathPrefix(rawChild);
-            var name = Path.GetFileName(cleanChild);
-            var rel = Path.GetRelativePath(cleanRoot, cleanChild).Replace('\\', '/');
-
-            bool isDir = false;
-            bool isReparse = false;
-            long size = 0;
-            DateTimeOffset lastWrite = DateTimeOffset.MinValue;
-
-            if (PathSafety.TryGetAttributes(rawChild, out var attr))
-            {
-                isDir = attr.HasFlag(FileAttributes.Directory);
-                isReparse = attr.HasFlag(FileAttributes.ReparsePoint);
-                try
-                {
-                    if (isDir)
-                    {
-                        lastWrite = new DateTimeOffset(Directory.GetLastWriteTimeUtc(rawChild), TimeSpan.Zero);
-                    }
-                    else
-                    {
-                        var fi = new FileInfo(rawChild);
-                        size = fi.Length;
-                        lastWrite = new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero);
-                    }
-                }
-                catch { }
-            }
-
-            entries.Add(new DirectoryEntryItem
-            {
-                Name = name,
-                RelativePath = rel,
-                IsDirectory = isDir,
-                IsReparsePoint = isReparse,
-                SizeBytes = size,
-                LastWriteUtc = lastWrite,
-                Extension = isDir ? "" : Path.GetExtension(name).ToLowerInvariant()
-            });
-        }
-
-        var ordered = entries
-            .OrderByDescending(e => e.IsDirectory)
-            .ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        pageSize = Math.Clamp(pageSize, 1, 1000);
-        page = Math.Max(1, page);
-        var paged = ordered.Skip((page - 1) * pageSize).Take(pageSize).ToList();
         var currentRel = string.IsNullOrWhiteSpace(relativePath)
             ? ""
             : Path.GetRelativePath(cleanRoot, resolvedDir).Replace('\\', '/');
         if (currentRel == ".") currentRel = "";
+        var relPrefix = string.IsNullOrEmpty(currentRel) ? "" : currentRel + "/";
+
+        var entries = new List<DirectoryEntryItem>();
+        var enumerable = new FileSystemEnumerable<DirectoryEntryItem>(
+            longResolved,
+            (ref FileSystemEntry entry) =>
+            {
+                var name = new string(entry.FileName);
+                var attr = entry.Attributes;
+                bool isDir = attr.HasFlag(FileAttributes.Directory);
+                bool isReparse = attr.HasFlag(FileAttributes.ReparsePoint);
+                return new DirectoryEntryItem
+                {
+                    Name = name,
+                    RelativePath = string.IsNullOrEmpty(relPrefix) ? name : relPrefix + name,
+                    IsDirectory = isDir,
+                    IsReparsePoint = isReparse,
+                    SizeBytes = isDir ? 0 : entry.Length,
+                    LastWriteUtc = entry.LastWriteTimeUtc,
+                    Extension = isDir ? "" : Path.GetExtension(name).ToLowerInvariant()
+                };
+            },
+            BrowseEnumerationOptions);
+
+        foreach (var entry in enumerable)
+        {
+            entries.Add(entry);
+        }
+
+        entries.Sort(static (a, b) =>
+        {
+            int cmp = b.IsDirectory.CompareTo(a.IsDirectory);
+            return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+        });
+
+        pageSize = Math.Clamp(pageSize, 1, 1000);
+        page = Math.Max(1, page);
+        int offset = (page - 1) * pageSize;
+        int take = Math.Min(pageSize, Math.Max(0, entries.Count - offset));
+        var paged = take > 0 ? entries.GetRange(offset, take) : [];
 
         return new DirectoryBrowseResponse
         {
             ItemId = item.Id,
             CurrentRelativePath = currentRel,
             Entries = paged,
-            TotalEntries = ordered.Count,
+            TotalEntries = entries.Count,
             Page = page,
             PageSize = pageSize,
-            HasMore = page * pageSize < ordered.Count
+            HasMore = page * pageSize < entries.Count
         };
     }
 
@@ -777,23 +811,50 @@ public sealed class RecycleBinOperations
             };
         }
 
-        // Read bounded prefix for text/binary detection
+        // Read bounded prefix for text/binary detection using a pooled buffer (avoids 256 KB LOH allocation)
         int toRead = (int)Math.Min(fi.Length, MaxTextPreviewBytes);
-        var buffer = new byte[toRead];
+        byte[]? rented = toRead > 0 ? ArrayPool<byte>.Shared.Rent(toRead) : null;
         try
         {
-            using var fs = new FileStream(longFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             int offset = 0;
-            while (offset < toRead)
+            if (toRead > 0)
             {
-                int read = fs.Read(buffer, offset, toRead - offset);
-                if (read == 0) break;
-                offset += read;
+                using var fs = new FileStream(longFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                while (offset < toRead)
+                {
+                    int read = fs.Read(rented!, offset, toRead - offset);
+                    if (read == 0) break;
+                    offset += read;
+                }
             }
-            if (offset < toRead)
+
+            var data = offset > 0 ? rented.AsSpan(0, offset) : ReadOnlySpan<byte>.Empty;
+
+            if (LooksBinary(data))
             {
-                Array.Resize(ref buffer, offset);
+                return new FilePreviewResponse
+                {
+                    ItemId = item.Id,
+                    RelativePath = cleanRel,
+                    FileName = displayName,
+                    Kind = "binary",
+                    FileSizeBytes = fi.Length,
+                    Message = "检测到二进制文件内容，不支持文本预览。"
+                };
             }
+
+            var text = DecodeText(data);
+            return new FilePreviewResponse
+            {
+                ItemId = item.Id,
+                RelativePath = cleanRel,
+                FileName = displayName,
+                Kind = "text",
+                MimeType = "text/plain; charset=utf-8",
+                Content = text,
+                FileSizeBytes = fi.Length,
+                Truncated = fi.Length > MaxTextPreviewBytes
+            };
         }
         catch (Exception ex)
         {
@@ -808,32 +869,11 @@ public sealed class RecycleBinOperations
                 RequiresElevation = PermissionClassifier.RequiresElevation(ex, snapshot.IsAdministrator)
             };
         }
-
-        if (LooksBinary(buffer))
+        finally
         {
-            return new FilePreviewResponse
-            {
-                ItemId = item.Id,
-                RelativePath = cleanRel,
-                FileName = displayName,
-                Kind = "binary",
-                FileSizeBytes = fi.Length,
-                Message = "检测到二进制文件内容，不支持文本预览。"
-            };
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
         }
-
-        var text = DecodeText(buffer);
-        return new FilePreviewResponse
-        {
-            ItemId = item.Id,
-            RelativePath = cleanRel,
-            FileName = displayName,
-            Kind = "text",
-            MimeType = "text/plain; charset=utf-8",
-            Content = text,
-            FileSizeBytes = fi.Length,
-            Truncated = fi.Length > MaxTextPreviewBytes
-        };
     }
 
     public (string LongFilePath, string MimeType) ResolveSafeImageStream(string itemId, string? relativePath)
@@ -922,17 +962,23 @@ public sealed class RecycleBinOperations
 
     private static string SanitizeFileName(string name)
     {
-        var invalid = Path.GetInvalidFileNameChars();
+        var span = name.AsSpan();
+        if (span.IndexOfAny(InvalidFileNameChars) < 0)
+        {
+            var trimmed = name.Trim();
+            return trimmed is "" or "." or ".." ? "_" : trimmed;
+        }
+
         var sb = new StringBuilder(name.Length);
         foreach (var ch in name)
         {
-            sb.Append(invalid.Contains(ch) ? '_' : ch);
+            sb.Append(InvalidFileNameChars.Contains(ch) ? '_' : ch);
         }
         var res = sb.ToString().Trim();
         return res is "" or "." or ".." ? "_" : res;
     }
 
-    private static bool LooksBinary(byte[] buffer)
+    private static bool LooksBinary(ReadOnlySpan<byte> buffer)
     {
         if (buffer.Length == 0) return false;
 
@@ -956,14 +1002,15 @@ public sealed class RecycleBinOperations
         return controlCount > checkLen * 0.15;
     }
 
-    private static string DecodeText(byte[] buffer)
+    private static string DecodeText(ReadOnlySpan<byte> buffer)
     {
+        if (buffer.Length == 0) return string.Empty;
         if (buffer.Length >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF)
-            return Encoding.UTF8.GetString(buffer, 3, buffer.Length - 3);
+            return Encoding.UTF8.GetString(buffer[3..]);
         if (buffer.Length >= 2 && buffer[0] == 0xFF && buffer[1] == 0xFE)
-            return Encoding.Unicode.GetString(buffer, 2, buffer.Length - 2);
+            return Encoding.Unicode.GetString(buffer[2..]);
         if (buffer.Length >= 2 && buffer[0] == 0xFE && buffer[1] == 0xFF)
-            return Encoding.BigEndianUnicode.GetString(buffer, 2, buffer.Length - 2);
+            return Encoding.BigEndianUnicode.GetString(buffer[2..]);
 
         return Encoding.UTF8.GetString(buffer);
     }
@@ -986,33 +1033,41 @@ public sealed class RecycleBinOperations
             var roots = AuditTreeBuilder.BuildPrefixCompressedRoots(capturedTargets);
             var (totalNodes, totalFiles, totalDirs, totalReparse, totalSize) = AuditTreeBuilder.ComputeTreeStats(roots);
 
-            int succeeded = results.Count(r => r.Status == "succeeded");
-            int skipped = results.Count(r => r.Status == "skipped");
-            int failed = results.Count(r => r.Status == "failed");
-            bool requiresElevation = results.Any(r => r.RequiresElevation);
+            int succeeded = 0, skipped = 0, failed = 0;
+            bool requiresElevation = false;
+            for (int i = 0; i < results.Count; i++)
+            {
+                var r = results[i];
+                if (r.Status == "succeeded") succeeded++;
+                else if (r.Status == "skipped") skipped++;
+                else if (r.Status == "failed") failed++;
+                if (r.RequiresElevation) requiresElevation = true;
+            }
 
             var status = ComputeBatchStatus(results.Count, succeeded, skipped, failed);
 
-            var volumes = capturedTargets
-                .Select(t => t.VolumeRoot)
-                .Where(v => !string.IsNullOrWhiteSpace(v))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(v => v, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var volSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var sidSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var sampleSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var samplePaths = new List<string>(5);
 
-            var sids = capturedTargets
-                .Select(t => t.Sid)
-                .Where(s => !string.IsNullOrWhiteSpace(s))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            for (int i = 0; i < capturedTargets.Count; i++)
+            {
+                var t = capturedTargets[i];
+                if (!string.IsNullOrWhiteSpace(t.VolumeRoot)) volSet.Add(t.VolumeRoot);
+                if (!string.IsNullOrWhiteSpace(t.Sid)) sidSet.Add(t.Sid);
+                if (samplePaths.Count < 5)
+                {
+                    var sample = !string.IsNullOrWhiteSpace(t.OriginalPath) ? t.OriginalPath : t.Node.Name;
+                    if (!string.IsNullOrWhiteSpace(sample) && sampleSet.Add(sample))
+                        samplePaths.Add(sample);
+                }
+            }
 
-            var samplePaths = capturedTargets
-                .Select(t => !string.IsNullOrWhiteSpace(t.OriginalPath) ? t.OriginalPath : t.Node.Name)
-                .Where(p => !string.IsNullOrWhiteSpace(p))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Take(5)
-                .ToList();
+            var volumes = volSet.ToList();
+            volumes.Sort(StringComparer.OrdinalIgnoreCase);
+            var sids = sidSet.ToList();
+            sids.Sort(StringComparer.OrdinalIgnoreCase);
 
             var auditId = AuditLogStore.GenerateAuditId(startedAtUtc);
             var summary = new AuditRecordSummary
@@ -1071,14 +1126,25 @@ public sealed class RecycleBinOperations
 
     private static BatchOperationResponse BuildBatchResponse(List<BatchItemResult> results, string? auditId = null)
     {
+        int succeeded = 0, skipped = 0, failed = 0;
+        bool requiresElevation = false;
+        for (int i = 0; i < results.Count; i++)
+        {
+            var r = results[i];
+            if (r.Status == "succeeded") succeeded++;
+            else if (r.Status == "skipped") skipped++;
+            else if (r.Status == "failed") failed++;
+            if (r.RequiresElevation) requiresElevation = true;
+        }
+
         return new BatchOperationResponse
         {
             AuditId = auditId,
             TotalRequested = results.Count,
-            SucceededCount = results.Count(r => r.Status == "succeeded"),
-            SkippedCount = results.Count(r => r.Status == "skipped"),
-            FailedCount = results.Count(r => r.Status == "failed"),
-            RequiresElevation = results.Any(r => r.RequiresElevation),
+            SucceededCount = succeeded,
+            SkippedCount = skipped,
+            FailedCount = failed,
+            RequiresElevation = requiresElevation,
             Results = results
         };
     }

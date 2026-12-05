@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import {
   Bookmark,
   Edit3,
@@ -9,14 +10,15 @@ import {
   User,
   UserX
 } from 'lucide-react';
-import type { ItemFilter, PresetDefinition, UserBinInfo, VolumeInfo } from '../types';
+import type { PresetDefinition, UserBinInfo, VolumeInfo } from '../types';
 import { formatBytes } from '../utils/format';
 
 interface SidebarNavProps {
   volumes: VolumeInfo[];
   userBins: UserBinInfo[];
   presets: PresetDefinition[];
-  filter: ItemFilter;
+  selectedVolumesList?: string[];
+  selectedSidsList?: string[];
   activePresetId: string | null;
   refreshingVolume: string | null;
   onToggleVolume: (volumeRoot: string) => void;
@@ -28,11 +30,12 @@ interface SidebarNavProps {
   onDeletePreset: (preset: PresetDefinition) => void;
 }
 
-export function SidebarNav({
+export const SidebarNav = memo(function SidebarNav({
   volumes,
   userBins,
   presets,
-  filter,
+  selectedVolumesList,
+  selectedSidsList,
   activePresetId,
   refreshingVolume,
   onToggleVolume,
@@ -43,50 +46,58 @@ export function SidebarNav({
   onEditPreset,
   onDeletePreset
 }: SidebarNavProps) {
-  const selectedVolumes = new Set((filter.volumes ?? []).map((v) => v.toUpperCase()));
-  const selectedSids = new Set((filter.sids ?? []).map((s) => s.toUpperCase()));
-
-  // Aggregate user bins across volumes by SID
-  const aggregatedUsers = new Map<
-    string,
-    {
-      sid: string;
-      accountName?: string | null;
-      isResolved: boolean;
-      itemCount: number;
-      totalSizeBytes: number;
-      accessibleCount: number;
-      restrictedCount: number;
-      errors: string[];
-    }
-  >();
-
-  for (const bin of userBins) {
-    const key = bin.sid.toUpperCase();
-    const existing = aggregatedUsers.get(key);
-    if (!existing) {
-      aggregatedUsers.set(key, {
-        sid: bin.sid,
-        accountName: bin.accountName,
-        isResolved: bin.isResolved,
-        itemCount: bin.itemCount,
-        totalSizeBytes: bin.totalSizeBytes,
-        accessibleCount: bin.isAccessible ? 1 : 0,
-        restrictedCount: bin.isAccessible ? 0 : 1,
-        errors: bin.accessError ? [`${bin.volumeRoot}: ${bin.accessError}`] : []
-      });
-    } else {
-      existing.itemCount += bin.itemCount;
-      existing.totalSizeBytes += bin.totalSizeBytes;
-      if (bin.isAccessible) existing.accessibleCount++;
-      else existing.restrictedCount++;
-      if (bin.accessError) existing.errors.push(`${bin.volumeRoot}: ${bin.accessError}`);
-    }
-  }
-
-  const usersList = Array.from(aggregatedUsers.values()).sort(
-    (a, b) => b.totalSizeBytes - a.totalSizeBytes || b.itemCount - a.itemCount
+  const selectedVolumes = useMemo(
+    () => new Set((selectedVolumesList ?? []).map((v) => v.toUpperCase())),
+    [selectedVolumesList]
   );
+  const selectedSids = useMemo(
+    () => new Set((selectedSidsList ?? []).map((s) => s.toUpperCase())),
+    [selectedSidsList]
+  );
+
+  // Aggregate user bins across volumes by SID only when userBins changes
+  const usersList = useMemo(() => {
+    const aggregatedUsers = new Map<
+      string,
+      {
+        sid: string;
+        accountName?: string | null;
+        isResolved: boolean;
+        itemCount: number;
+        totalSizeBytes: number;
+        accessibleCount: number;
+        restrictedCount: number;
+        errors: string[];
+      }
+    >();
+
+    for (const bin of userBins) {
+      const key = bin.sid.toUpperCase();
+      const existing = aggregatedUsers.get(key);
+      if (!existing) {
+        aggregatedUsers.set(key, {
+          sid: bin.sid,
+          accountName: bin.accountName,
+          isResolved: bin.isResolved,
+          itemCount: bin.itemCount,
+          totalSizeBytes: bin.totalSizeBytes,
+          accessibleCount: bin.isAccessible ? 1 : 0,
+          restrictedCount: bin.isAccessible ? 0 : 1,
+          errors: bin.accessError ? [`${bin.volumeRoot}: ${bin.accessError}`] : []
+        });
+      } else {
+        existing.itemCount += bin.itemCount;
+        existing.totalSizeBytes += bin.totalSizeBytes;
+        if (bin.isAccessible) existing.accessibleCount++;
+        else existing.restrictedCount++;
+        if (bin.accessError) existing.errors.push(`${bin.volumeRoot}: ${bin.accessError}`);
+      }
+    }
+
+    return Array.from(aggregatedUsers.values()).sort(
+      (a, b) => b.totalSizeBytes - a.totalSizeBytes || b.itemCount - a.itemCount
+    );
+  }, [userBins]);
 
   return (
     <aside className="sidebar">
@@ -263,4 +274,4 @@ export function SidebarNav({
       </div>
     </aside>
   );
-}
+});

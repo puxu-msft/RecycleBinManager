@@ -1,5 +1,6 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
 using RecycleBinManager.Server.Models;
 
 namespace RecycleBinManager.Server.Services;
@@ -17,6 +18,51 @@ public sealed record NativeEntryMetadata
     public uint? HardLinkCount { get; init; }
     public NativeFileIdentity? NativeIdentity { get; init; }
     public string? Error { get; init; }
+}
+
+internal readonly struct NativeEntryMetadataRaw
+{
+    public bool Exists { get; init; }
+    public bool IsDirectory { get; init; }
+    public bool IsReparsePoint { get; init; }
+    public long SizeBytes { get; init; }
+    public DateTimeOffset? CreatedAtUtc { get; init; }
+    public DateTimeOffset? LastWriteAtUtc { get; init; }
+    public DateTimeOffset? LastAccessAtUtc { get; init; }
+    public FileAttributes? Attributes { get; init; }
+    public uint? HardLinkCount { get; init; }
+    public NativeFileIdentity? NativeIdentity { get; init; }
+    public string? Error { get; init; }
+
+    public NativeEntryMetadata ToRecord() => new()
+    {
+        Exists = Exists,
+        IsDirectory = IsDirectory,
+        IsReparsePoint = IsReparsePoint,
+        SizeBytes = SizeBytes,
+        CreatedAtUtc = CreatedAtUtc,
+        LastWriteAtUtc = LastWriteAtUtc,
+        LastAccessAtUtc = LastAccessAtUtc,
+        Attributes = Attributes,
+        HardLinkCount = HardLinkCount,
+        NativeIdentity = NativeIdentity,
+        Error = Error
+    };
+
+    public static NativeEntryMetadataRaw FromRecord(NativeEntryMetadata r) => new()
+    {
+        Exists = r.Exists,
+        IsDirectory = r.IsDirectory,
+        IsReparsePoint = r.IsReparsePoint,
+        SizeBytes = r.SizeBytes,
+        CreatedAtUtc = r.CreatedAtUtc,
+        LastWriteAtUtc = r.LastWriteAtUtc,
+        LastAccessAtUtc = r.LastAccessAtUtc,
+        Attributes = r.Attributes,
+        HardLinkCount = r.HardLinkCount,
+        NativeIdentity = r.NativeIdentity,
+        Error = r.Error
+    };
 }
 
 public interface INativeFileMetadataProvider
@@ -37,6 +83,11 @@ public sealed class WindowsNativeFileMetadataProvider : INativeFileMetadataProvi
     private const uint FileFlagBackupSemantics = 0x02000000;
     private const uint FileFlagOpenReparsePoint = 0x00200000;
     private const int FileIdInfoClass = 0x12;
+    private static readonly nint InvalidHandleValue = new(-1);
+
+    // Volume serial numbers repeat across thousands of files on the same volume; cache their hex strings.
+    private static readonly ConcurrentDictionary<ulong, string> VolumeSerial64Cache = new();
+    private static readonly ConcurrentDictionary<uint, string> VolumeSerial32Cache = new();
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FileTime
@@ -97,25 +148,29 @@ public sealed class WindowsNativeFileMetadataProvider : INativeFileMetadataProvi
     }
 
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern SafeFileHandle CreateFileW(
+    private static extern nint CreateFileW(
         string lpFileName,
         uint dwDesiredAccess,
         uint dwShareMode,
-        IntPtr lpSecurityAttributes,
+        nint lpSecurityAttributes,
         uint dwCreationDisposition,
         uint dwFlagsAndAttributes,
-        IntPtr hTemplateFile);
+        nint hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(nint hObject);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandle(
-        SafeFileHandle hFile,
+        nint hFile,
         out ByHandleFileInformation lpFileInformation);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandleEx(
-        SafeFileHandle hFile,
+        nint hFile,
         int fileInformationClass,
         out FileIdInfo lpFileInformation,
         uint dwBufferSize);
@@ -126,44 +181,56 @@ public sealed class WindowsNativeFileMetadataProvider : INativeFileMetadataProvi
             return new NativeEntryMetadata { Exists = false };
 
         var longPath = PathSafety.ToLongPath(path);
+        return CollectMetadataRawLongPath(longPath).ToRecord();
+    }
 
-        // Open handle with dwDesiredAccess = 0 (strictly metadata query: zero data read permission)
+    internal NativeEntryMetadataRaw CollectMetadataRawLongPath(string longPath)
+    {
+        // Open raw handle with dwDesiredAccess = 0 (strictly metadata query: zero data read permission)
         // and FILE_FLAG_OPEN_REPARSE_POINT so symlinks/junctions are never traversed.
-        using var handle = CreateFileW(
+        // Using a raw handle + try/finally CloseHandle avoids allocating a finalizable SafeFileHandle per file.
+        nint handle = CreateFileW(
             longPath,
             dwDesiredAccess: 0,
             dwShareMode: FileShareRead | FileShareWrite | FileShareDelete,
-            lpSecurityAttributes: IntPtr.Zero,
+            lpSecurityAttributes: 0,
             dwCreationDisposition: OpenExisting,
             dwFlagsAndAttributes: FileFlagBackupSemantics | FileFlagOpenReparsePoint,
-            hTemplateFile: IntPtr.Zero);
+            hTemplateFile: 0);
 
-        if (!handle.IsInvalid)
+        if (handle != InvalidHandleValue && handle != 0)
         {
-            return ReadMetadataFromHandle(handle, longPath);
+            try
+            {
+                return ReadMetadataFromHandle(handle, longPath);
+            }
+            finally
+            {
+                CloseHandle(handle);
+            }
         }
 
         int win32Err = Marshal.GetLastWin32Error();
         // ERROR_FILE_NOT_FOUND (2) or ERROR_PATH_NOT_FOUND (3)
         if (win32Err is 2 or 3)
         {
-            return new NativeEntryMetadata { Exists = false };
+            return new NativeEntryMetadataRaw { Exists = false };
         }
 
         return FallbackCollectViaBcl(longPath, $"Win32 CreateFileW(metadata) error {win32Err}");
     }
 
-    private static NativeEntryMetadata ReadMetadataFromHandle(SafeFileHandle handle, string longPath)
+    private static NativeEntryMetadataRaw ReadMetadataFromHandle(nint handle, string longPath)
     {
         NativeFileIdentity? identity = null;
 
         // Primary O(1) identity: 128-bit NTFS/ReFS FileId + 64-bit VolumeSerialNumber
-        if (GetFileInformationByHandleEx(handle, FileIdInfoClass, out var idInfo, (uint)Marshal.SizeOf<FileIdInfo>()))
+        if (GetFileInformationByHandleEx(handle, FileIdInfoClass, out var idInfo, (uint)Unsafe.SizeOf<FileIdInfo>()))
         {
             identity = new NativeFileIdentity
             {
                 Kind = "file_id_128",
-                VolumeSerialNumber = idInfo.VolumeSerialNumber.ToString("X16"),
+                VolumeSerialNumber = FormatVolumeSerial64(idInfo.VolumeSerialNumber),
                 FileId = idInfo.FileId.ToHexString()
             };
         }
@@ -181,12 +248,12 @@ public sealed class WindowsNativeFileMetadataProvider : INativeFileMetadataProvi
                 identity = new NativeFileIdentity
                 {
                     Kind = "file_index_64",
-                    VolumeSerialNumber = info.VolumeSerialNumber.ToString("X8"),
+                    VolumeSerialNumber = FormatVolumeSerial32(info.VolumeSerialNumber),
                     FileId = fileIndex.ToString("X16")
                 };
             }
 
-            return new NativeEntryMetadata
+            return new NativeEntryMetadataRaw
             {
                 Exists = true,
                 IsDirectory = isDir,
@@ -206,11 +273,33 @@ public sealed class WindowsNativeFileMetadataProvider : INativeFileMetadataProvi
         return bcl with { NativeIdentity = identity ?? bcl.NativeIdentity };
     }
 
-    private static NativeEntryMetadata FallbackCollectViaBcl(string longPath, string? handleError)
+    private static string FormatVolumeSerial64(ulong serial)
+    {
+        if (VolumeSerial64Cache.TryGetValue(serial, out var cached))
+            return cached;
+
+        var formatted = serial.ToString("X16");
+        if (VolumeSerial64Cache.Count < 64)
+            VolumeSerial64Cache.TryAdd(serial, formatted);
+        return formatted;
+    }
+
+    private static string FormatVolumeSerial32(uint serial)
+    {
+        if (VolumeSerial32Cache.TryGetValue(serial, out var cached))
+            return cached;
+
+        var formatted = serial.ToString("X8");
+        if (VolumeSerial32Cache.Count < 64)
+            VolumeSerial32Cache.TryAdd(serial, formatted);
+        return formatted;
+    }
+
+    private static NativeEntryMetadataRaw FallbackCollectViaBcl(string longPath, string? handleError)
     {
         if (!PathSafety.TryGetAttributes(longPath, out var attrs))
         {
-            return new NativeEntryMetadata
+            return new NativeEntryMetadataRaw
             {
                 Exists = false,
                 Error = handleError
@@ -247,7 +336,7 @@ public sealed class WindowsNativeFileMetadataProvider : INativeFileMetadataProvi
             handleError ??= ex.Message;
         }
 
-        return new NativeEntryMetadata
+        return new NativeEntryMetadataRaw
         {
             Exists = true,
             IsDirectory = isDir,

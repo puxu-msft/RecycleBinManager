@@ -1,3 +1,7 @@
+using System.Buffers;
+using System.Globalization;
+using System.IO.Enumeration;
+using System.Text;
 using RecycleBinManager.Server.Models;
 
 namespace RecycleBinManager.Server.Services;
@@ -15,6 +19,16 @@ public static class AuditTreeBuilder
 {
     public const string VirtualMissingPathPrefix = "<未记录原路径>";
 
+    private static readonly EnumerationOptions AuditEnumerationOptions = new()
+    {
+        AttributesToSkip = 0,
+        IgnoreInaccessible = false,
+        RecurseSubdirectories = false
+    };
+
+    private static readonly SearchValues<char> CsvEscapeChars = SearchValues.Create(",\"\r\n");
+    private static readonly UTF8Encoding Utf8WithBom = new(encoderShouldEmitUTF8Identifier: true);
+
     /// <summary>
     /// Captures complete zero-content-read metadata and recursive directory tree for a RecycleItem
     /// BEFORE any destructive or moving operation mutates the disk.
@@ -25,15 +39,22 @@ public static class AuditTreeBuilder
         INativeFileMetadataProvider metadataProvider)
     {
         var leafName = ExtractLeafName(item);
-        NativeEntryMetadata? rootMeta = null;
+        var winProvider = metadataProvider as WindowsNativeFileMetadataProvider;
+        NativeEntryMetadataRaw rootMeta = default;
+        bool hasRootMeta = false;
+        string? rootLongPath = null;
 
         if (item.HasRFile && !string.IsNullOrWhiteSpace(item.RFilePath))
         {
-            rootMeta = metadataProvider.CollectMetadata(item.RFilePath);
+            rootLongPath = PathSafety.ToLongPath(item.RFilePath);
+            rootMeta = winProvider is not null
+                ? winProvider.CollectMetadataRawLongPath(rootLongPath)
+                : NativeEntryMetadataRaw.FromRecord(metadataProvider.CollectMetadata(item.RFilePath));
+            hasRootMeta = true;
         }
 
-        bool isReparse = (rootMeta?.Exists == true && rootMeta.IsReparsePoint) || item.IsReparsePoint;
-        bool isDir = rootMeta?.Exists == true
+        bool isReparse = (hasRootMeta && rootMeta.Exists && rootMeta.IsReparsePoint) || item.IsReparsePoint;
+        bool isDir = hasRootMeta && rootMeta.Exists
             ? rootMeta.IsDirectory
             : item.EntryType == EntryType.Directory;
 
@@ -41,7 +62,7 @@ public static class AuditTreeBuilder
             ? AuditNodeKind.ReparsePoint
             : isDir
                 ? AuditNodeKind.Directory
-                : (rootMeta?.Exists == true || item.EntryType == EntryType.File)
+                : ((hasRootMeta && rootMeta.Exists) || item.EntryType == EntryType.File)
                     ? AuditNodeKind.File
                     : AuditNodeKind.Unknown;
 
@@ -50,11 +71,11 @@ public static class AuditTreeBuilder
         int? descFiles = null;
         int? descDirs = null;
         int? descReparse = null;
-        string? metadataError = rootMeta?.Error;
+        string? metadataError = hasRootMeta ? rootMeta.Error : null;
 
-        if (nodeKind == AuditNodeKind.Directory && rootMeta?.Exists == true && !string.IsNullOrWhiteSpace(item.RFilePath))
+        if (nodeKind == AuditNodeKind.Directory && hasRootMeta && rootMeta.Exists && rootLongPath is not null)
         {
-            var walk = CaptureDirectoryChildren(item.RFilePath, metadataProvider);
+            var walk = CaptureDirectoryChildrenIterative(rootLongPath, metadataProvider, winProvider);
             children = walk.Children.Count > 0 ? walk.Children : null;
             totalSizeBytes = walk.TotalBytes;
             descFiles = walk.FileCount;
@@ -62,16 +83,14 @@ public static class AuditTreeBuilder
             descReparse = walk.ReparsePointCount;
             if (!string.IsNullOrWhiteSpace(walk.Error))
             {
-                metadataError = string.IsNullOrWhiteSpace(metadataError)
-                    ? walk.Error
-                    : $"{metadataError}; {walk.Error}";
+                metadataError = CombineErrors(metadataError, walk.Error);
             }
         }
         else if (nodeKind == AuditNodeKind.ReparsePoint)
         {
             totalSizeBytes = 0;
         }
-        else if (rootMeta?.Exists == true)
+        else if (hasRootMeta && rootMeta.Exists)
         {
             totalSizeBytes = rootMeta.SizeBytes;
         }
@@ -91,16 +110,16 @@ public static class AuditTreeBuilder
             DescendantFileCount = descFiles,
             DescendantDirectoryCount = descDirs,
             DescendantReparsePointCount = descReparse,
-            CreatedAtUtc = rootMeta?.CreatedAtUtc,
-            LastWriteAtUtc = rootMeta?.LastWriteAtUtc ?? item.RFileLastWriteUtc,
-            LastAccessAtUtc = rootMeta?.LastAccessAtUtc,
+            CreatedAtUtc = hasRootMeta ? rootMeta.CreatedAtUtc : null,
+            LastWriteAtUtc = (hasRootMeta ? rootMeta.LastWriteAtUtc : null) ?? item.RFileLastWriteUtc,
+            LastAccessAtUtc = hasRootMeta ? rootMeta.LastAccessAtUtc : null,
             DeletedAtUtc = item.DeletedAtUtc,
-            Attributes = rootMeta?.Attributes?.ToString(),
+            Attributes = hasRootMeta ? FormatFileAttributes(rootMeta.Attributes) : null,
             Extension = nodeKind == AuditNodeKind.File
-                ? (!string.IsNullOrEmpty(item.Extension) ? item.Extension : Path.GetExtension(leafName).ToLowerInvariant())
+                ? (!string.IsNullOrEmpty(item.Extension) ? item.Extension : GetLowerExtensionOrNull(leafName))
                 : null,
-            HardLinkCount = rootMeta?.HardLinkCount,
-            NativeIdentity = rootMeta?.NativeIdentity,
+            HardLinkCount = hasRootMeta ? rootMeta.HardLinkCount : null,
+            NativeIdentity = hasRootMeta ? rootMeta.NativeIdentity : null,
             ItemId = item.Id,
             VolumeRoot = item.VolumeRoot,
             FileSystem = item.FileSystem,
@@ -160,7 +179,7 @@ public static class AuditTreeBuilder
         };
     }
 
-    private sealed record DirectoryWalkResult(
+    private readonly record struct DirectoryWalkResult(
         List<AuditTreeNode> Children,
         long TotalBytes,
         int FileCount,
@@ -168,108 +187,212 @@ public static class AuditTreeBuilder
         int ReparsePointCount,
         string? Error);
 
-    private static DirectoryWalkResult CaptureDirectoryChildren(
-        string directoryPath,
-        INativeFileMetadataProvider metadataProvider)
+    private readonly struct PendingSubDir
     {
-        var longDir = PathSafety.ToLongPath(directoryPath);
-        IEnumerable<string> rawEntries;
-        try
+        public required string LongPath { get; init; }
+        public required string Name { get; init; }
+        public required NativeEntryMetadataRaw Meta { get; init; }
+    }
+
+    private sealed class DirWorkFrame
+    {
+        public required string LongDirPath;
+        public List<AuditTreeNode> Children = [];
+        public List<PendingSubDir>? PendingSubDirs;
+        public int NextSubDirIndex;
+        public long TotalBytes;
+        public int FileCount;
+        public int DirectoryCount;
+        public int ReparsePointCount;
+        public string? EnumError;
+        public bool Enumerated;
+        public PendingSubDir? SelfInfo;
+    }
+
+    private static DirectoryWalkResult CaptureDirectoryChildrenIterative(
+        string rootLongDir,
+        INativeFileMetadataProvider metadataProvider,
+        WindowsNativeFileMetadataProvider? winProvider)
+    {
+        var stack = new Stack<DirWorkFrame>(16);
+        stack.Push(new DirWorkFrame { LongDirPath = rootLongDir });
+
+        while (stack.Count > 0)
         {
-            rawEntries = Directory.EnumerateFileSystemEntries(longDir);
-        }
-        catch (Exception ex)
-        {
-            return new DirectoryWalkResult([], 0, 0, 0, 0, ex.Message);
-        }
-
-        var children = new List<AuditTreeNode>();
-        long totalBytes = 0;
-        int fileCount = 0;
-        int dirCount = 0;
-        int reparseCount = 0;
-
-        foreach (var rawEntry in rawEntries)
-        {
-            var cleanEntry = PathSafety.StripLongPathPrefix(rawEntry);
-            var childName = Path.GetFileName(cleanEntry);
-            if (string.IsNullOrEmpty(childName))
-                continue;
-
-            var meta = metadataProvider.CollectMetadata(cleanEntry);
-
-            if (meta.IsReparsePoint)
+            var frame = stack.Peek();
+            if (!frame.Enumerated)
             {
-                // Strictly do NOT traverse into reparse points / symlinks / junctions
-                reparseCount++;
-                children.Add(new AuditTreeNode
+                frame.Enumerated = true;
+                try
                 {
-                    Name = childName,
-                    NodeKind = AuditNodeKind.ReparsePoint,
-                    IsReparsePoint = true,
-                    SizeBytes = 0,
-                    CreatedAtUtc = meta.CreatedAtUtc,
-                    LastWriteAtUtc = meta.LastWriteAtUtc,
-                    LastAccessAtUtc = meta.LastAccessAtUtc,
-                    Attributes = meta.Attributes?.ToString(),
-                    HardLinkCount = meta.HardLinkCount,
-                    NativeIdentity = meta.NativeIdentity,
-                    MetadataError = meta.Error
+                    // Close the directory search handle before descending into child directories
+                    // so concurrent OS handle usage stays O(1) regardless of tree depth.
+                    var enumerable = new FileSystemEnumerable<(string LongPath, string Name)>(
+                        frame.LongDirPath,
+                        static (ref FileSystemEntry entry) => (entry.ToFullPath(), new string(entry.FileName)),
+                        AuditEnumerationOptions);
+
+                    foreach (var (childLongPath, childName) in enumerable)
+                    {
+                        if (string.IsNullOrEmpty(childName))
+                            continue;
+
+                        var meta = winProvider is not null
+                            ? winProvider.CollectMetadataRawLongPath(childLongPath)
+                            : NativeEntryMetadataRaw.FromRecord(
+                                metadataProvider.CollectMetadata(PathSafety.StripLongPathPrefix(childLongPath)));
+
+                        if (meta.IsReparsePoint)
+                        {
+                            // Strictly do NOT traverse into reparse points / symlinks / junctions
+                            frame.ReparsePointCount++;
+                            frame.Children.Add(new AuditTreeNode
+                            {
+                                Name = childName,
+                                NodeKind = AuditNodeKind.ReparsePoint,
+                                IsReparsePoint = true,
+                                SizeBytes = 0,
+                                CreatedAtUtc = meta.CreatedAtUtc,
+                                LastWriteAtUtc = meta.LastWriteAtUtc,
+                                LastAccessAtUtc = meta.LastAccessAtUtc,
+                                Attributes = FormatFileAttributes(meta.Attributes),
+                                HardLinkCount = meta.HardLinkCount,
+                                NativeIdentity = meta.NativeIdentity,
+                                MetadataError = meta.Error
+                            });
+                        }
+                        else if (meta.IsDirectory)
+                        {
+                            frame.PendingSubDirs ??= [];
+                            frame.PendingSubDirs.Add(new PendingSubDir
+                            {
+                                LongPath = childLongPath,
+                                Name = childName,
+                                Meta = meta
+                            });
+                        }
+                        else
+                        {
+                            frame.FileCount++;
+                            frame.TotalBytes += meta.SizeBytes;
+                            frame.Children.Add(new AuditTreeNode
+                            {
+                                Name = childName,
+                                NodeKind = AuditNodeKind.File,
+                                SizeBytes = meta.SizeBytes,
+                                CreatedAtUtc = meta.CreatedAtUtc,
+                                LastWriteAtUtc = meta.LastWriteAtUtc,
+                                LastAccessAtUtc = meta.LastAccessAtUtc,
+                                Attributes = FormatFileAttributes(meta.Attributes),
+                                Extension = GetLowerExtensionOrNull(childName),
+                                HardLinkCount = meta.HardLinkCount,
+                                NativeIdentity = meta.NativeIdentity,
+                                MetadataError = meta.Error
+                            });
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    frame.EnumError = ex.Message;
+                }
+            }
+
+            if (frame.PendingSubDirs is not null && frame.NextSubDirIndex < frame.PendingSubDirs.Count)
+            {
+                var nextSub = frame.PendingSubDirs[frame.NextSubDirIndex++];
+                stack.Push(new DirWorkFrame
+                {
+                    LongDirPath = nextSub.LongPath,
+                    SelfInfo = nextSub
                 });
                 continue;
             }
 
-            if (meta.IsDirectory)
+            stack.Pop();
+            if (frame.Children.Count > 1)
             {
-                var sub = CaptureDirectoryChildren(cleanEntry, metadataProvider);
-                dirCount += 1 + sub.DirectoryCount;
-                fileCount += sub.FileCount;
-                reparseCount += sub.ReparsePointCount;
-                totalBytes += sub.TotalBytes;
+                frame.Children.Sort(CompareTreeNodes);
+            }
 
-                var err = CombineErrors(meta.Error, sub.Error);
-                children.Add(new AuditTreeNode
-                {
-                    Name = childName,
-                    NodeKind = AuditNodeKind.Directory,
-                    SizeBytes = sub.TotalBytes,
-                    DescendantFileCount = sub.FileCount,
-                    DescendantDirectoryCount = sub.DirectoryCount,
-                    DescendantReparsePointCount = sub.ReparsePointCount,
-                    CreatedAtUtc = meta.CreatedAtUtc,
-                    LastWriteAtUtc = meta.LastWriteAtUtc,
-                    LastAccessAtUtc = meta.LastAccessAtUtc,
-                    Attributes = meta.Attributes?.ToString(),
-                    HardLinkCount = meta.HardLinkCount,
-                    NativeIdentity = meta.NativeIdentity,
-                    MetadataError = err,
-                    Children = sub.Children.Count > 0 ? sub.Children : null
-                });
-            }
-            else
+            if (frame.SelfInfo is null)
             {
-                fileCount++;
-                totalBytes += meta.SizeBytes;
-                var ext = Path.GetExtension(childName).ToLowerInvariant();
-                children.Add(new AuditTreeNode
-                {
-                    Name = childName,
-                    NodeKind = AuditNodeKind.File,
-                    SizeBytes = meta.SizeBytes,
-                    CreatedAtUtc = meta.CreatedAtUtc,
-                    LastWriteAtUtc = meta.LastWriteAtUtc,
-                    LastAccessAtUtc = meta.LastAccessAtUtc,
-                    Attributes = meta.Attributes?.ToString(),
-                    Extension = string.IsNullOrEmpty(ext) ? null : ext,
-                    HardLinkCount = meta.HardLinkCount,
-                    NativeIdentity = meta.NativeIdentity,
-                    MetadataError = meta.Error
-                });
+                return new DirectoryWalkResult(
+                    frame.Children,
+                    frame.TotalBytes,
+                    frame.FileCount,
+                    frame.DirectoryCount,
+                    frame.ReparsePointCount,
+                    frame.EnumError);
             }
+
+            var self = frame.SelfInfo.Value;
+            var parent = stack.Peek();
+            parent.DirectoryCount += 1 + frame.DirectoryCount;
+            parent.FileCount += frame.FileCount;
+            parent.ReparsePointCount += frame.ReparsePointCount;
+            parent.TotalBytes += frame.TotalBytes;
+
+            parent.Children.Add(new AuditTreeNode
+            {
+                Name = self.Name,
+                NodeKind = AuditNodeKind.Directory,
+                SizeBytes = frame.TotalBytes,
+                DescendantFileCount = frame.FileCount,
+                DescendantDirectoryCount = frame.DirectoryCount,
+                DescendantReparsePointCount = frame.ReparsePointCount,
+                CreatedAtUtc = self.Meta.CreatedAtUtc,
+                LastWriteAtUtc = self.Meta.LastWriteAtUtc,
+                LastAccessAtUtc = self.Meta.LastAccessAtUtc,
+                Attributes = FormatFileAttributes(self.Meta.Attributes),
+                HardLinkCount = self.Meta.HardLinkCount,
+                NativeIdentity = self.Meta.NativeIdentity,
+                MetadataError = CombineErrors(self.Meta.Error, frame.EnumError),
+                Children = frame.Children.Count > 0 ? frame.Children : null
+            });
         }
 
-        children.Sort(CompareTreeNodes);
-        return new DirectoryWalkResult(children, totalBytes, fileCount, dirCount, reparseCount, null);
+        return new DirectoryWalkResult([], 0, 0, 0, 0, null);
+    }
+
+    private static string? FormatFileAttributes(FileAttributes? attrs)
+    {
+        if (!attrs.HasValue) return null;
+        return attrs.Value switch
+        {
+            FileAttributes.Archive => "Archive",
+            FileAttributes.Directory => "Directory",
+            FileAttributes.Normal => "Normal",
+            FileAttributes.ReadOnly => "ReadOnly",
+            FileAttributes.Hidden => "Hidden",
+            FileAttributes.ReadOnly | FileAttributes.Archive => "ReadOnly, Archive",
+            FileAttributes.Hidden | FileAttributes.Archive => "Hidden, Archive",
+            FileAttributes.System | FileAttributes.Archive => "System, Archive",
+            FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.Archive => "ReadOnly, Hidden, Archive",
+            FileAttributes.Archive | FileAttributes.NotContentIndexed => "Archive, NotContentIndexed",
+            FileAttributes.ReadOnly | FileAttributes.Archive | FileAttributes.NotContentIndexed => "ReadOnly, Archive, NotContentIndexed",
+            FileAttributes.Hidden | FileAttributes.Directory => "Hidden, Directory",
+            FileAttributes.Hidden | FileAttributes.System | FileAttributes.Directory => "Hidden, System, Directory",
+            FileAttributes.Directory | FileAttributes.NotContentIndexed => "Directory, NotContentIndexed",
+            FileAttributes.Directory | FileAttributes.ReparsePoint => "Directory, ReparsePoint",
+            FileAttributes.Directory | FileAttributes.Archive => "Directory, Archive",
+            _ => attrs.Value.ToString()
+        };
+    }
+
+    private static string? GetLowerExtensionOrNull(string name)
+    {
+        var extSpan = Path.GetExtension(name.AsSpan());
+        if (extSpan.IsEmpty) return null;
+
+        if (extSpan.Length <= 32)
+        {
+            Span<char> lower = stackalloc char[extSpan.Length];
+            extSpan.ToLowerInvariant(lower);
+            return new string(lower);
+        }
+
+        return new string(extSpan).ToLowerInvariant();
     }
 
     private sealed class PrefixTrieBuilderNode
@@ -342,20 +465,35 @@ public static class AuditTreeBuilder
     private static AuditTreeNode CompressPrefixNode(PrefixTrieBuilderNode node)
     {
         // Radix compression: merge linear chains of pure non-virtual prefix nodes
-        var mergedName = node.Segment;
         var current = node;
+        StringBuilder? mergedSb = null;
 
         while (!current.IsVirtualPrefix &&
                current.TargetChildren.Count == 0 &&
                current.PrefixChildren.Count == 1)
         {
-            var onlyChild = current.PrefixChildren.Values.First();
-            if (onlyChild.IsVirtualPrefix)
+            PrefixTrieBuilderNode? onlyChild = null;
+            foreach (var v in current.PrefixChildren.Values)
+            {
+                onlyChild = v;
+                break;
+            }
+            if (onlyChild is null || onlyChild.IsVirtualPrefix)
                 break;
 
-            mergedName = JoinPathSegment(mergedName, onlyChild.Segment);
+            if (mergedSb is null)
+            {
+                mergedSb = new StringBuilder(node.Segment.Length + onlyChild.Segment.Length + 32);
+                mergedSb.Append(node.Segment);
+            }
+
+            if (mergedSb.Length > 0 && mergedSb[^1] != '\\')
+                mergedSb.Append('\\');
+            mergedSb.Append(onlyChild.Segment);
             current = onlyChild;
         }
+
+        var mergedName = mergedSb is not null ? mergedSb.ToString() : node.Segment;
 
         var children = new List<AuditTreeNode>(current.PrefixChildren.Count + current.TargetChildren.Count);
         foreach (var prefixChild in current.PrefixChildren.Values)
@@ -364,12 +502,13 @@ public static class AuditTreeBuilder
         }
 
         children.AddRange(current.TargetChildren);
-        children.Sort(CompareTreeNodes);
+        if (children.Count > 1)
+            children.Sort(CompareTreeNodes);
 
         long aggregateSize = 0;
-        foreach (var child in children)
+        for (int i = 0; i < children.Count; i++)
         {
-            aggregateSize += child.SizeBytes;
+            aggregateSize += children[i].SizeBytes;
         }
 
         return new AuditTreeNode
@@ -393,7 +532,10 @@ public static class AuditTreeBuilder
 
         var cleaned = PathSafety.StripLongPathPrefix(originalPath).Trim();
         // Normalize forward slashes to backslashes for consistent Windows logical path storage
-        cleaned = cleaned.Replace('/', '\\');
+        if (cleaned.Contains('/'))
+        {
+            cleaned = cleaned.Replace('/', '\\');
+        }
 
         var segments = new List<string>();
 
@@ -460,8 +602,16 @@ public static class AuditTreeBuilder
         int reparse = 0;
         long totalSize = 0;
 
-        void Walk(AuditTreeNode node)
+        if (roots.Count == 0)
+            return (0, 0, 0, 0, 0);
+
+        var stack = new Stack<AuditTreeNode>(Math.Max(roots.Count, 16));
+        for (int i = roots.Count - 1; i >= 0; i--)
+            stack.Push(roots[i]);
+
+        while (stack.Count > 0)
         {
+            var node = stack.Pop();
             if (node.NodeKind != AuditNodeKind.Prefix)
             {
                 totalNodes++;
@@ -489,26 +639,32 @@ public static class AuditTreeBuilder
                 }
             }
 
-            if (node.Children is not null)
+            if (node.Children is { Count: > 0 } children)
             {
-                foreach (var child in node.Children)
-                    Walk(child);
+                for (int i = children.Count - 1; i >= 0; i--)
+                    stack.Push(children[i]);
             }
         }
-
-        foreach (var root in roots)
-            Walk(root);
 
         return (totalNodes, files, dirs, reparse, totalSize);
     }
 
     public static List<AuditFlattenedRow> FlattenTree(AuditRecordDetail detail)
     {
-        var rows = new List<AuditFlattenedRow>();
         var summary = detail.Summary;
+        int estimatedCount = summary.TotalNodeCount > 0 ? summary.TotalNodeCount : 16;
+        var rows = new List<AuditFlattenedRow>(estimatedCount);
 
-        void Walk(AuditTreeNode node, string? parentPath, AuditTreeNode? enclosingTarget)
+        if (detail.Roots.Count == 0)
+            return rows;
+
+        var stack = new Stack<(AuditTreeNode Node, string? ParentPath, AuditTreeNode? EnclosingTarget)>(Math.Max(detail.Roots.Count, 16));
+        for (int i = detail.Roots.Count - 1; i >= 0; i--)
+            stack.Push((detail.Roots[i], null, null));
+
+        while (stack.Count > 0)
         {
+            var (node, parentPath, enclosingTarget) = stack.Pop();
             var currentPath = JoinPathSegment(parentPath, node.Name);
             var activeTarget = node.IsOperationTarget ? node : enclosingTarget;
 
@@ -555,22 +711,344 @@ public static class AuditTreeBuilder
                 });
             }
 
-            if (node.Children is not null)
+            if (node.Children is { Count: > 0 } children)
             {
-                foreach (var child in node.Children)
-                {
-                    Walk(child, currentPath, activeTarget);
-                }
+                for (int i = children.Count - 1; i >= 0; i--)
+                    stack.Push((children[i], currentPath, activeTarget));
             }
-        }
-
-        foreach (var root in detail.Roots)
-        {
-            Walk(root, null, null);
         }
 
         return rows;
     }
+
+    private const string AuditCsvHeader = "审计ID,操作类型,操作时间(UTC),执行用户,管理员权限,节点类型,是否操作目标,完整逻辑路径,名称,大小(字节),$I记录大小(字节),子文件数,子目录数,子重解析点数,创建时间(UTC),修改时间(UTC),访问时间(UTC),回收站删除时间(UTC),文件属性,重解析点,扩展名,硬链接数,原生标识类型,卷序列号,原生FileId,卷,文件系统,用户SID,账户名,$I/$R键,$I版本,健康状态,执行结果,输出路径,结果消息,需提权,元数据错误";
+
+    /// <summary>
+    /// Streams flattened CSV directly from the prefix-compressed tree without allocating
+    /// intermediate AuditFlattenedRow lists, StringBuilders, or large byte[] buffers.
+    /// </summary>
+    public static void WriteFlattenedCsvToStream(AuditRecordDetail detail, Stream destination)
+    {
+        using var sw = new StreamWriter(destination, Utf8WithBom, bufferSize: 16384, leaveOpen: true);
+        sw.WriteLine(AuditCsvHeader);
+
+        Span<char> numBuf = stackalloc char[32];
+        Span<char> dateBuf = stackalloc char[40];
+
+        var summary = detail.Summary;
+        var startedAtStr = summary.StartedAtUtc.ToString("O", CultureInfo.InvariantCulture);
+        var opStr = OpTypeToString(summary.OperationType);
+        var isAdminStr = summary.IsAdministrator ? "true" : "false";
+        int emittedRows = 0;
+
+        if (detail.Roots.Count > 0)
+        {
+            var stack = new Stack<(AuditTreeNode Node, string? ParentPath, AuditTreeNode? EnclosingTarget)>(Math.Max(detail.Roots.Count, 16));
+            for (int i = detail.Roots.Count - 1; i >= 0; i--)
+                stack.Push((detail.Roots[i], null, null));
+
+            while (stack.Count > 0)
+            {
+                var (node, parentPath, enclosingTarget) = stack.Pop();
+                var activeTarget = node.IsOperationTarget ? node : enclosingTarget;
+                bool hasChildren = node.Children is { Count: > 0 };
+
+                if (node.NodeKind != AuditNodeKind.Prefix)
+                {
+                    WriteAuditCsvNodeRow(sw, summary, opStr, startedAtStr, isAdminStr, node, activeTarget, parentPath, numBuf, dateBuf);
+                    emittedRows++;
+                }
+
+                if (hasChildren)
+                {
+                    var currentPath = JoinPathSegment(parentPath, node.Name);
+                    var children = node.Children!;
+                    for (int i = children.Count - 1; i >= 0; i--)
+                        stack.Push((children[i], currentPath, activeTarget));
+                }
+            }
+        }
+
+        if (emittedRows == 0)
+        {
+            WriteAuditCsvEmptyOperationRow(sw, summary, opStr, startedAtStr, isAdminStr);
+        }
+
+        sw.Flush();
+    }
+
+    public static async Task WriteFlattenedCsvToStreamAsync(
+        AuditRecordDetail detail,
+        Stream destination,
+        CancellationToken cancellationToken = default)
+    {
+        const int flushThresholdBytes = 16384;
+        using var chunk = new MemoryStream(flushThresholdBytes * 2);
+        using var sw = new StreamWriter(chunk, Utf8WithBom, bufferSize: 8192, leaveOpen: true);
+
+        sw.WriteLine(AuditCsvHeader);
+
+        var numBuf = new char[32];
+        var dateBuf = new char[40];
+        var summary = detail.Summary;
+        var startedAtStr = summary.StartedAtUtc.ToString("O", CultureInfo.InvariantCulture);
+        var opStr = OpTypeToString(summary.OperationType);
+        var isAdminStr = summary.IsAdministrator ? "true" : "false";
+        int emittedRows = 0;
+
+        if (detail.Roots.Count > 0)
+        {
+            var stack = new Stack<(AuditTreeNode Node, string? ParentPath, AuditTreeNode? EnclosingTarget)>(Math.Max(detail.Roots.Count, 16));
+            for (int i = detail.Roots.Count - 1; i >= 0; i--)
+                stack.Push((detail.Roots[i], null, null));
+
+            while (stack.Count > 0)
+            {
+                var (node, parentPath, enclosingTarget) = stack.Pop();
+                var activeTarget = node.IsOperationTarget ? node : enclosingTarget;
+                bool hasChildren = node.Children is { Count: > 0 };
+
+                if (node.NodeKind != AuditNodeKind.Prefix)
+                {
+                    WriteAuditCsvNodeRow(sw, summary, opStr, startedAtStr, isAdminStr, node, activeTarget, parentPath, numBuf, dateBuf);
+                    emittedRows++;
+
+                    if (chunk.Position >= flushThresholdBytes)
+                    {
+                        sw.Flush();
+                        await destination.WriteAsync(chunk.GetBuffer().AsMemory(0, (int)chunk.Position), cancellationToken);
+                        chunk.SetLength(0);
+                    }
+                }
+
+                if (hasChildren)
+                {
+                    var currentPath = JoinPathSegment(parentPath, node.Name);
+                    var children = node.Children!;
+                    for (int i = children.Count - 1; i >= 0; i--)
+                        stack.Push((children[i], currentPath, activeTarget));
+                }
+            }
+        }
+
+        if (emittedRows == 0)
+        {
+            WriteAuditCsvEmptyOperationRow(sw, summary, opStr, startedAtStr, isAdminStr);
+        }
+
+        sw.Flush();
+        if (chunk.Position > 0)
+        {
+            await destination.WriteAsync(chunk.GetBuffer().AsMemory(0, (int)chunk.Position), cancellationToken);
+        }
+    }
+
+    private static void WriteAuditCsvEmptyOperationRow(
+        StreamWriter sw,
+        AuditRecordSummary s,
+        string opStr,
+        string startedAtStr,
+        string isAdminStr)
+    {
+        // Emit single operation-level row with exact 37 columns (e.g. elevate audit record)
+        WriteCsvField(sw, s.AuditId); sw.Write(',');
+        sw.Write(opStr); sw.Write(',');
+        sw.Write(startedAtStr); sw.Write(',');
+        WriteCsvField(sw, s.ActorUser); sw.Write(',');
+        sw.Write(isAdminStr); sw.Write(',');
+        sw.Write("operation,true,,,0,,,,,,,,,,,,,,,,,,,,,,,");
+        sw.Write(StatusToString(s.Status)); sw.Write(",,");
+        WriteCsvField(sw, s.RequestParameters?.Message); sw.Write(',');
+        sw.Write(s.RequiresElevation ? "true" : "false"); sw.Write(',');
+        sw.WriteLine();
+    }
+
+    private static void WriteAuditCsvNodeRow(
+        StreamWriter sw,
+        AuditRecordSummary summary,
+        string opStr,
+        string startedAtStr,
+        string isAdminStr,
+        AuditTreeNode node,
+        AuditTreeNode? activeTarget,
+        string? parentPath,
+        Span<char> numBuf,
+        Span<char> dateBuf)
+    {
+        WriteCsvField(sw, summary.AuditId); sw.Write(',');
+        sw.Write(opStr); sw.Write(',');
+        sw.Write(startedAtStr); sw.Write(',');
+        WriteCsvField(sw, summary.ActorUser); sw.Write(',');
+        sw.Write(isAdminStr); sw.Write(',');
+        sw.Write(NodeKindToString(node.NodeKind)); sw.Write(',');
+        sw.Write(node.IsOperationTarget ? "true" : "false"); sw.Write(',');
+        WriteCsvJoinedPathField(sw, parentPath, node.Name); sw.Write(',');
+        WriteCsvField(sw, node.Name); sw.Write(',');
+        WriteLong(sw, node.SizeBytes, numBuf); sw.Write(',');
+        if (node.RecordedSizeBytes.HasValue) WriteLong(sw, node.RecordedSizeBytes.Value, numBuf); sw.Write(',');
+        if (node.DescendantFileCount.HasValue) WriteInt(sw, node.DescendantFileCount.Value, numBuf); sw.Write(',');
+        if (node.DescendantDirectoryCount.HasValue) WriteInt(sw, node.DescendantDirectoryCount.Value, numBuf); sw.Write(',');
+        if (node.DescendantReparsePointCount.HasValue) WriteInt(sw, node.DescendantReparsePointCount.Value, numBuf); sw.Write(',');
+        WriteUtc(sw, node.CreatedAtUtc, dateBuf); sw.Write(',');
+        WriteUtc(sw, node.LastWriteAtUtc, dateBuf); sw.Write(',');
+        WriteUtc(sw, node.LastAccessAtUtc, dateBuf); sw.Write(',');
+        WriteUtc(sw, node.DeletedAtUtc ?? activeTarget?.DeletedAtUtc, dateBuf); sw.Write(',');
+        WriteCsvField(sw, node.Attributes); sw.Write(',');
+        sw.Write(node.IsReparsePoint ? "true" : "false"); sw.Write(',');
+        WriteCsvField(sw, node.Extension); sw.Write(',');
+        if (node.HardLinkCount.HasValue) WriteUInt(sw, node.HardLinkCount.Value, numBuf); sw.Write(',');
+        WriteCsvField(sw, node.NativeIdentity?.Kind); sw.Write(',');
+        WriteCsvField(sw, node.NativeIdentity?.VolumeSerialNumber); sw.Write(',');
+        WriteCsvField(sw, node.NativeIdentity?.FileId); sw.Write(',');
+        WriteCsvField(sw, node.VolumeRoot ?? activeTarget?.VolumeRoot); sw.Write(',');
+        WriteCsvField(sw, node.FileSystem ?? activeTarget?.FileSystem); sw.Write(',');
+        WriteCsvField(sw, node.Sid ?? activeTarget?.Sid); sw.Write(',');
+        WriteCsvField(sw, node.AccountName ?? activeTarget?.AccountName); sw.Write(',');
+        WriteCsvField(sw, node.RecycleKey ?? activeTarget?.RecycleKey); sw.Write(',');
+        var iVer = node.IFileVersion ?? activeTarget?.IFileVersion;
+        if (iVer.HasValue) WriteInt(sw, iVer.Value, numBuf); sw.Write(',');
+        var health = node.HealthStatus ?? activeTarget?.HealthStatus;
+        if (health.HasValue) sw.Write(HealthToString(health.Value)); sw.Write(',');
+        WriteCsvField(sw, node.ResultStatus ?? activeTarget?.ResultStatus); sw.Write(',');
+        WriteCsvField(sw, node.OutputPath ?? activeTarget?.OutputPath); sw.Write(',');
+        WriteCsvField(sw, node.ResultMessage ?? activeTarget?.ResultMessage); sw.Write(',');
+        var reqElev = node.RequiresElevation ?? activeTarget?.RequiresElevation;
+        if (reqElev == true) sw.Write("true");
+        else if (reqElev == false) sw.Write("false");
+        sw.Write(',');
+        WriteCsvField(sw, node.MetadataError);
+        sw.WriteLine();
+    }
+
+    private static void WriteLong(StreamWriter sw, long val, Span<char> buf)
+    {
+        if (val.TryFormat(buf, out int len, provider: CultureInfo.InvariantCulture))
+            sw.Write(buf[..len]);
+    }
+
+    private static void WriteInt(StreamWriter sw, int val, Span<char> buf)
+    {
+        if (val.TryFormat(buf, out int len, provider: CultureInfo.InvariantCulture))
+            sw.Write(buf[..len]);
+    }
+
+    private static void WriteUInt(StreamWriter sw, uint val, Span<char> buf)
+    {
+        if (val.TryFormat(buf, out int len, provider: CultureInfo.InvariantCulture))
+            sw.Write(buf[..len]);
+    }
+
+    private static void WriteUtc(StreamWriter sw, DateTimeOffset? val, Span<char> buf)
+    {
+        if (val.HasValue && val.Value.ToUniversalTime().TryFormat(buf, out int len, "O", CultureInfo.InvariantCulture))
+            sw.Write(buf[..len]);
+    }
+
+    private static void WriteCsvJoinedPathField(StreamWriter sw, string? parentPath, string childName)
+    {
+        if (string.IsNullOrEmpty(parentPath))
+        {
+            WriteCsvField(sw, childName);
+            return;
+        }
+        if (string.IsNullOrEmpty(childName))
+        {
+            WriteCsvField(sw, parentPath);
+            return;
+        }
+
+        var parentSpan = parentPath.AsSpan();
+        var childSpan = childName.AsSpan();
+        bool needSep = parentSpan[^1] != '\\';
+        bool needsQuotes = parentSpan.IndexOfAny(CsvEscapeChars) >= 0 || childSpan.IndexOfAny(CsvEscapeChars) >= 0;
+
+        if (!needsQuotes)
+        {
+            sw.Write(parentSpan);
+            if (needSep) sw.Write('\\');
+            sw.Write(childSpan);
+            return;
+        }
+
+        sw.Write('"');
+        WriteCsvQuotedBody(sw, parentSpan);
+        if (needSep) sw.Write('\\');
+        WriteCsvQuotedBody(sw, childSpan);
+        sw.Write('"');
+    }
+
+    private static void WriteCsvQuotedBody(StreamWriter sw, ReadOnlySpan<char> span)
+    {
+        int start = 0;
+        while (start < span.Length)
+        {
+            int quoteRel = span[start..].IndexOf('"');
+            if (quoteRel < 0)
+            {
+                sw.Write(span[start..]);
+                break;
+            }
+            if (quoteRel > 0)
+            {
+                sw.Write(span.Slice(start, quoteRel));
+            }
+            sw.Write("\"\"");
+            start += quoteRel + 1;
+        }
+    }
+
+    private static void WriteCsvField(StreamWriter sw, string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return;
+        var span = value.AsSpan();
+        if (span.IndexOfAny(CsvEscapeChars) < 0)
+        {
+            sw.Write(span);
+            return;
+        }
+
+        sw.Write('"');
+        WriteCsvQuotedBody(sw, span);
+        sw.Write('"');
+    }
+
+    private static string OpTypeToString(AuditOperationType op) => op switch
+    {
+        AuditOperationType.Delete => "delete",
+        AuditOperationType.Restore => "restore",
+        AuditOperationType.Extract => "extract",
+        AuditOperationType.Elevate => "elevate",
+        _ => op.ToString().ToLowerInvariant()
+    };
+
+    private static string StatusToString(AuditRecordStatus st) => st switch
+    {
+        AuditRecordStatus.Succeeded => "succeeded",
+        AuditRecordStatus.Partial => "partial",
+        AuditRecordStatus.Failed => "failed",
+        AuditRecordStatus.Skipped => "skipped",
+        AuditRecordStatus.Accepted => "accepted",
+        AuditRecordStatus.Rejected => "rejected",
+        _ => st.ToString().ToLowerInvariant()
+    };
+
+    private static string NodeKindToString(AuditNodeKind kind) => kind switch
+    {
+        AuditNodeKind.Prefix => "prefix",
+        AuditNodeKind.File => "file",
+        AuditNodeKind.Directory => "directory",
+        AuditNodeKind.ReparsePoint => "reparse_point",
+        _ => "unknown"
+    };
+
+    private static string HealthToString(ItemHealthStatus status) => status switch
+    {
+        ItemHealthStatus.Normal => "normal",
+        ItemHealthStatus.OrphanI => "orphan_i",
+        ItemHealthStatus.OrphanR => "orphan_r",
+        ItemHealthStatus.CorruptedI => "corrupted_i",
+        _ => "normal"
+    };
 
     /// <summary>
     /// Filters a prefix-compressed tree by keyword, retaining matching nodes and their ancestor chain.
@@ -630,30 +1108,26 @@ public static class AuditTreeBuilder
         if (string.IsNullOrWhiteSpace(keyword))
             return true;
 
-        var query = keyword.Trim();
+        if (roots.Count == 0)
+            return false;
 
-        bool Walk(AuditTreeNode node, string? parentPath)
+        var query = keyword.Trim();
+        var stack = new Stack<(AuditTreeNode Node, string? ParentPath)>(Math.Max(roots.Count, 16));
+        for (int i = roots.Count - 1; i >= 0; i--)
+            stack.Push((roots[i], null));
+
+        while (stack.Count > 0)
         {
+            var (node, parentPath) = stack.Pop();
             var fullPath = JoinPathSegment(parentPath, node.Name);
             if (node.NodeKind != AuditNodeKind.Prefix && NodeMatches(node, fullPath, query))
                 return true;
 
-            if (node.Children is not null)
+            if (node.Children is { Count: > 0 } children)
             {
-                foreach (var child in node.Children)
-                {
-                    if (Walk(child, fullPath))
-                        return true;
-                }
+                for (int i = children.Count - 1; i >= 0; i--)
+                    stack.Push((children[i], fullPath));
             }
-
-            return false;
-        }
-
-        foreach (var root in roots)
-        {
-            if (Walk(root, null))
-                return true;
         }
 
         return false;

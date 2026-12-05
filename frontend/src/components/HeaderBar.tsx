@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { BarChart3, Keyboard, RefreshCw, ScrollText, ShieldAlert, ShieldCheck, ShieldPlus, Trash2 } from 'lucide-react';
 import type { OverviewResponse } from '../types';
 import { formatBytes, formatDateTime } from '../utils/format';
@@ -13,7 +14,7 @@ interface HeaderBarProps {
   onRequestElevate: () => void;
 }
 
-export function HeaderBar({
+export const HeaderBar = memo(function HeaderBar({
   overview,
   loading,
   showStats,
@@ -110,4 +111,4 @@ export function HeaderBar({
       </div>
     </header>
   );
-}
+});

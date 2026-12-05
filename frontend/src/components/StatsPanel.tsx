@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import type { StatBucket, StatsResponse } from '../types';
 import { formatBytes } from '../utils/format';
 
@@ -9,7 +10,7 @@ interface StatsPanelProps {
   onSelectAge: (ageKey: string) => void;
 }
 
-function StatBucketList({
+const StatBucketList = memo(function StatBucketList({
   buckets,
   maxBytes,
   onClick
@@ -52,19 +53,32 @@ function StatBucketList({
       })}
     </>
   );
+});
+
+function maxBucketBytes(buckets: StatBucket[]): number {
+  let max = 0;
+  for (let i = 0; i < buckets.length; i++) {
+    if (buckets[i].sizeBytes > max) max = buckets[i].sizeBytes;
+  }
+  return max;
 }
 
-export function StatsPanel({
+export const StatsPanel = memo(function StatsPanel({
   stats,
   onSelectVolume,
   onSelectSid,
   onSelectExtension,
   onSelectAge
 }: StatsPanelProps) {
-  const maxVol = Math.max(0, ...stats.byVolume.map((b) => b.sizeBytes));
-  const maxUser = Math.max(0, ...stats.byUser.map((b) => b.sizeBytes));
-  const maxExt = Math.max(0, ...stats.topExtensions.map((b) => b.sizeBytes));
-  const maxAge = Math.max(0, ...stats.byAge.map((b) => b.sizeBytes));
+  const { maxVol, maxUser, maxExt, maxAge } = useMemo(
+    () => ({
+      maxVol: maxBucketBytes(stats.byVolume),
+      maxUser: maxBucketBytes(stats.byUser),
+      maxExt: maxBucketBytes(stats.topExtensions),
+      maxAge: maxBucketBytes(stats.byAge)
+    }),
+    [stats]
+  );
 
   return (
     <section className="stats-panel">
@@ -101,4 +115,4 @@ export function StatsPanel({
       </div>
     </section>
   );
-}
+});

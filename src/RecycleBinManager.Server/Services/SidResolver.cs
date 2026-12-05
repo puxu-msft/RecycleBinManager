@@ -15,6 +15,10 @@ public sealed class WindowsSidResolver : ISidResolver
     private readonly ConcurrentDictionary<string, (string? AccountName, bool IsResolved)> _cache =
         new(StringComparer.OrdinalIgnoreCase);
 
+    // Process token elevation and identity are invariant for the lifetime of the process.
+    private readonly Lazy<bool> _isAdministrator = new(ComputeIsCurrentProcessAdministrator);
+    private readonly Lazy<string> _currentUserName = new(ComputeCurrentUserName);
+
     public (string? AccountName, bool IsResolved) ResolveSid(string sid)
     {
         if (string.IsNullOrWhiteSpace(sid))
@@ -35,7 +39,11 @@ public sealed class WindowsSidResolver : ISidResolver
         });
     }
 
-    public bool IsCurrentProcessAdministrator()
+    public bool IsCurrentProcessAdministrator() => _isAdministrator.Value;
+
+    public string GetCurrentUserName() => _currentUserName.Value;
+
+    private static bool ComputeIsCurrentProcessAdministrator()
     {
         try
         {
@@ -49,7 +57,7 @@ public sealed class WindowsSidResolver : ISidResolver
         }
     }
 
-    public string GetCurrentUserName()
+    private static string ComputeCurrentUserName()
     {
         try
         {

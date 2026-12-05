@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, RefreshCw, ShieldAlert, ShieldPlus, X, XCircle } from 'lucide-react';
-import { ApiError, api } from '../api';
+import { ApiError, api, isAbortError } from '../api';
 import type {
   BatchOperationResponse,
   ConflictStrategy,
@@ -131,11 +131,21 @@ export function RestoreModal({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    const controller = new AbortController();
     api
-      .precheckRestore(itemIds)
-      .then(setPrecheck)
-      .catch((e) => setError(e instanceof Error ? e.message : '预检失败'))
-      .finally(() => setLoading(false));
+      .precheckRestore(itemIds, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setPrecheck(res);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted && !isAbortError(e)) {
+          setError(e instanceof Error ? e.message : '预检失败');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
   }, [itemIds]);
 
   const handleRun = async () => {
@@ -443,11 +453,21 @@ export function PermanentDeleteModal({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    const controller = new AbortController();
     api
-      .getDeleteSummary(itemIds)
-      .then(setSummary)
-      .catch((e) => setError(e instanceof Error ? e.message : '加载删除摘要失败'))
-      .finally(() => setLoading(false));
+      .getDeleteSummary(itemIds, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setSummary(res);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted && !isAbortError(e)) {
+          setError(e instanceof Error ? e.message : '加载删除摘要失败');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
   }, [itemIds]);
 
   const handleDelete = async () => {
@@ -851,6 +871,24 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
   );
 }
 
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /* 7. Elevation & Seamless Reconnect Modal */
 export function ElevationReconnectModal({
   previousInstanceId,
@@ -867,55 +905,54 @@ export function ElevationReconnectModal({
   const [pollRun, setPollRun] = useState(0);
 
   const startPolling = useCallback(
-    (expectedOldId: string) => {
+    (expectedOldId: string, controller: AbortController) => {
       setPhase('polling');
       setElapsedSec(0);
       setMessage('请在弹出的 Windows UAC 窗口中点击「是」确认授权。命令行 Wrapper 将在同一端口无缝重启服务...');
 
-      let cancelled = false;
       const startedAt = Date.now();
       const timeoutMs = 45_000;
+      const { signal } = controller;
 
       const tickTimer = window.setInterval(() => {
-        if (!cancelled) {
+        if (!signal.aborted) {
           setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
         }
       }, 1000);
 
       const pollLoop = async () => {
-        // Give old worker a brief moment to close its listener before polling
-        await new Promise((r) => window.setTimeout(r, 450));
+        try {
+          // Give old worker a brief moment to close its listener before polling
+          await abortableSleep(450, signal);
 
-        while (!cancelled) {
-          if (Date.now() - startedAt > timeoutMs) {
-            setPhase('timeout');
-            setMessage('等待新服务实例响应超时。请确认是否已处理 Windows UAC 弹窗，或检查命令行终端输出。');
-            break;
-          }
-
-          try {
-            const status = await api.getSystemStatus();
-            if (status.instanceId && status.instanceId !== expectedOldId) {
-              window.clearInterval(tickTimer);
-              if (!cancelled) {
-                onReconnected(status);
-              }
-              return;
+          while (!signal.aborted) {
+            if (Date.now() - startedAt > timeoutMs) {
+              setPhase('timeout');
+              setMessage('等待新服务实例响应超时。请确认是否已处理 Windows UAC 弹窗，或检查命令行终端输出。');
+              break;
             }
-          } catch {
-            // Expected while old worker exits and elevated worker starts
+
+            try {
+              const status = await api.getSystemStatus(signal);
+              if (signal.aborted) return;
+              if (status.instanceId && status.instanceId !== expectedOldId) {
+                onReconnected(status);
+                return;
+              }
+            } catch {
+              // Expected while old worker exits and elevated worker starts
+            }
+
+            await abortableSleep(500, signal);
           }
-
-          await new Promise((r) => window.setTimeout(r, 500));
+        } finally {
+          window.clearInterval(tickTimer);
         }
-
-        window.clearInterval(tickTimer);
       };
 
       void pollLoop();
 
       return () => {
-        cancelled = true;
         window.clearInterval(tickTimer);
       };
     },
@@ -923,17 +960,17 @@ export function ElevationReconnectModal({
   );
 
   useEffect(() => {
-    let cleanupPoll: (() => void) | undefined;
-    let aborted = false;
+    const controller = new AbortController();
+    let cleanupTick: (() => void) | undefined;
 
     const trigger = async () => {
       try {
-        const res = await api.requestElevateRestart();
-        if (aborted) return;
+        const res = await api.requestElevateRestart(controller.signal);
+        if (controller.signal.aborted) return;
         const oldId = res.instanceId || previousInstanceId;
-        cleanupPoll = startPolling(oldId);
+        cleanupTick = startPolling(oldId, controller);
       } catch (err) {
-        if (aborted) return;
+        if (controller.signal.aborted || isAbortError(err)) return;
         setPhase('error');
         setMessage(err instanceof Error ? err.message : '请求提权重启失败');
       }
@@ -942,12 +979,12 @@ export function ElevationReconnectModal({
     if (pollRun === 0) {
       void trigger();
     } else {
-      cleanupPoll = startPolling(previousInstanceId);
+      cleanupTick = startPolling(previousInstanceId, controller);
     }
 
     return () => {
-      aborted = true;
-      cleanupPoll?.();
+      controller.abort();
+      cleanupTick?.();
     };
   }, [pollRun, previousInstanceId, startPolling]);
 

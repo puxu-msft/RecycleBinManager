@@ -126,5 +126,106 @@ public class ScannerAndQueryTests
         Assert.Equal(1, stats.CorruptedICount);
         Assert.Equal(2, stats.ByVolume.Count);
         Assert.Equal(2, stats.ByUser.Count);
+
+        // Test incremental RemoveItemsFromCache delta accuracy
+        scanner.RemoveItemsFromCache(["non_existent_id"]);
+        Assert.Equal(6, scanner.GetOrScanSnapshot().Items.Count);
+
+        scanner.RemoveItemsFromCache([normalFile.Id, volDItem.Id]);
+        var afterRemove = scanner.GetOrScanSnapshot();
+        Assert.Equal(4, afterRemove.Items.Count);
+        Assert.False(afterRemove.ItemsById.ContainsKey(normalFile.Id));
+        Assert.False(afterRemove.ItemsById.ContainsKey(volDItem.Id));
+
+        var volCInfo = afterRemove.Volumes.Single(v => v.RootPath.Equals(volC, StringComparison.OrdinalIgnoreCase));
+        var volDInfo = afterRemove.Volumes.Single(v => v.RootPath.Equals(volD, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(4, volCInfo.ItemCount);
+        Assert.Equal(500_000 + 2048 + 1234 + 321, volCInfo.TotalRecycleSizeBytes);
+        Assert.Equal(0, volDInfo.ItemCount);
+        Assert.Equal(0, volDInfo.TotalRecycleSizeBytes);
+
+        var aliceBin = afterRemove.UserBins.Single(u => u.Sid == sidAlice);
+        var orphanBin = afterRemove.UserBins.Single(u => u.Sid == sidOrphan);
+        Assert.Equal(4, aliceBin.ItemCount);
+        Assert.Equal(500_000 + 2048 + 1234 + 321, aliceBin.TotalSizeBytes);
+        Assert.Equal(0, orphanBin.ItemCount);
+        Assert.Equal(0, orphanBin.TotalSizeBytes);
     }
+
+    [Fact]
+    public async Task QueryEngine_HandlesAgeBucketsNullSortOrderUnknownFilterTokensAndStreamingExportParity()
+    {
+        var now = new DateTimeOffset(2026, 6, 15, 12, 0, 0, TimeSpan.Zero);
+        var items = new List<RecycleItem>
+        {
+            MakeItem("id1", @"C:\", "S-1", "a.txt", 100, now.AddHours(-6)),        // 1d
+            MakeItem("id2", @"C:\", "S-1", "b.log", 200, now.AddDays(-3)),         // 7d
+            MakeItem("id3", @"C:\", "S-1", "c, \"q\".txt", 300, now.AddDays(-15)), // 30d + CSV special chars
+            MakeItem("id4", @"D:\", "S-2", "d.zip", 400, now.AddDays(-60)),        // 90d
+            MakeItem("id5", @"D:\", "S-2", "noext", 500, now.AddDays(-120)),       // 90d+ + no ext
+            MakeItem("id6", @"D:\", "S-2", "nulltime.bin", 600, null)              // unknown age + null DeletedAtUtc
+        };
+
+        // 1. Single-pass ComputeStats age buckets
+        var stats = ItemQueryEngine.ComputeStats(items, nowUtc: now);
+        Assert.Equal(100, stats.ByAge.Single(b => b.Key == "1d").SizeBytes);
+        Assert.Equal(200, stats.ByAge.Single(b => b.Key == "7d").SizeBytes);
+        Assert.Equal(300, stats.ByAge.Single(b => b.Key == "30d").SizeBytes);
+        Assert.Equal(400, stats.ByAge.Single(b => b.Key == "90d").SizeBytes);
+        Assert.Equal(500, stats.ByAge.Single(b => b.Key == "90d+").SizeBytes);
+        Assert.Equal(600, stats.ByAge.Single(b => b.Key == "unknown").SizeBytes);
+        Assert.Contains(stats.TopExtensions, e => e.Key == ItemQueryEngine.NoExtensionSentinel && e.Count == 1);
+
+        // 2. Null DeletedAtUtc always sorts LAST in both asc and desc
+        var desc = ItemQueryEngine.FilterAndSort(items, null, [new SortCriterion { Field = "deletedAt", Direction = "desc" }], now);
+        Assert.Equal("id1", desc[0].Id);
+        Assert.Equal("id6", desc[^1].Id);
+
+        var asc = ItemQueryEngine.FilterAndSort(items, null, [new SortCriterion { Field = "deletedAt", Direction = "asc" }], now);
+        Assert.Equal("id5", asc[0].Id);
+        Assert.Equal("id6", asc[^1].Id);
+
+        // 3. Unrecognized EntryTypes / HealthStatuses token matches nothing
+        Assert.Empty(ItemQueryEngine.Filter(items, new ItemFilter { EntryTypes = ["nonexistent"] }, now));
+        Assert.Empty(ItemQueryEngine.Filter(items, new ItemFilter { HealthStatuses = ["nonexistent"] }, now));
+
+        // 4. Streaming CSV and JSON exports match byte-for-byte with ExportCsv/ExportJson
+        var syncCsv = ItemQueryEngine.ExportCsv(items);
+        using var asyncCsvStream = new MemoryStream();
+        await ItemQueryEngine.WriteCsvToStreamAsync(items, asyncCsvStream);
+        Assert.Equal(syncCsv, asyncCsvStream.ToArray());
+
+        var syncJson = ItemQueryEngine.ExportJson(items);
+        using var asyncJsonStream = new MemoryStream();
+        await ItemQueryEngine.WriteJsonToStreamAsync(items, asyncJsonStream);
+        Assert.Equal(syncJson, asyncJsonStream.ToArray());
+
+        // 5. ComputeItemId case-insensitivity and long key (>256 chars ArrayPool branch)
+        var longKey = new string('k', 300) + ".txt";
+        Assert.Equal(
+            RecycleBinScanner.ComputeItemId(@"c:\", "s-1-5-21-1", longKey),
+            RecycleBinScanner.ComputeItemId(@"C:\", "S-1-5-21-1", longKey.ToUpperInvariant()));
+    }
+
+    private static RecycleItem MakeItem(string id, string vol, string sid, string name, long size, DateTimeOffset? deletedAt) => new()
+    {
+        Id = id,
+        VolumeRoot = vol,
+        FileSystem = "NTFS",
+        Sid = sid,
+        AccountName = sid,
+        IsSidResolved = true,
+        RecycleKey = id,
+        HealthStatus = ItemHealthStatus.Normal,
+        EntryType = EntryType.File,
+        IFileVersion = 2,
+        OriginalName = name,
+        OriginalPath = $@"{vol}Work\{name}",
+        OriginalDirectory = $@"{vol}Work",
+        Extension = Path.GetExtension(name).ToLowerInvariant(),
+        SizeBytes = size,
+        DeletedAtUtc = deletedAt,
+        HasIFile = true,
+        HasRFile = true
+    };
 }

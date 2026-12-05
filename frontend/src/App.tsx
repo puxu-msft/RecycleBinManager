@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ShieldAlert, ShieldPlus, X } from 'lucide-react';
-import { ApiError, api } from './api';
+import { ApiError, api, isAbortError } from './api';
 import { AuditLogModal } from './components/AuditLogModal';
 import { BatchActionBar } from './components/BatchActionBar';
 import {
@@ -25,10 +25,15 @@ import type {
   PresetDefinition,
   RecycleItem,
   SortCriterion,
-  SystemStatus
+  SystemStatus,
+  UserBinInfo,
+  VolumeInfo
 } from './types';
 
 const DEFAULT_SORT: SortCriterion[] = [{ field: 'deletedAt', direction: 'desc' }];
+const EMPTY_VOLUMES: VolumeInfo[] = [];
+const EMPTY_USER_BINS: UserBinInfo[] = [];
+const EMPTY_ITEMS: RecycleItem[] = [];
 
 export function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
@@ -47,9 +52,8 @@ export function App() {
 
   const [showStats, setShowStats] = useState(true);
   const [dismissRestrictionBanner, setDismissRestrictionBanner] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [selectedAllBytes, setSelectedAllBytes] = useState<number | null>(null);
-  const [lastSelectedIdx, setLastSelectedIdx] = useState<number | null>(null);
   const [inspectedItem, setInspectedItem] = useState<RecycleItem | null>(null);
 
   // Modals
@@ -68,55 +72,116 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const queryAbortRef = useRef<AbortController | null>(null);
+  const lastSelectedIdxRef = useRef<number | null>(null);
+
+  const items = queryResult?.items ?? EMPTY_ITEMS;
+
+  // Refs holding latest state so memoized child callbacks and the global keydown listener remain stable.
+  const latestRef = useRef({
+    filter,
+    sort,
+    page,
+    pageSize,
+    items,
+    selectedIds,
+    modalMode,
+    inspectedItem,
+    overview
+  });
+  latestRef.current = {
+    filter,
+    sort,
+    page,
+    pageSize,
+    items,
+    selectedIds,
+    modalMode,
+    inspectedItem,
+    overview
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimer.current !== null) {
+        window.clearTimeout(toastTimer.current);
+      }
+      queryAbortRef.current?.abort();
+    };
+  }, []);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => {
+      toastTimer.current = null;
+      setToast(null);
+    }, 3200);
   }, []);
 
-  const loadOverview = useCallback(async () => {
-    setLoadingOverview(true);
-    try {
-      const [ov, pr] = await Promise.all([api.getOverview(), api.getPresets()]);
-      setOverview(ov);
-      setPresets(pr);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '加载总览失败');
-    } finally {
-      setLoadingOverview(false);
-    }
-  }, [notify]);
+  const loadOverview = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoadingOverview(true);
+      try {
+        const [ov, pr] = await Promise.all([api.getOverview(signal), api.getPresets(signal)]);
+        if (signal?.aborted) return;
+        setOverview(ov);
+        setPresets(pr);
+      } catch (err) {
+        if (!isAbortError(err)) {
+          notify(err instanceof Error ? err.message : '加载总览失败');
+        }
+      } finally {
+        if (!signal?.aborted) {
+          setLoadingOverview(false);
+        }
+      }
+    },
+    [notify]
+  );
 
   const runQuery = useCallback(
     async (f: ItemFilter, s: SortCriterion[], p: number, ps: number) => {
+      queryAbortRef.current?.abort();
+      const controller = new AbortController();
+      queryAbortRef.current = controller;
+
       setLoadingQuery(true);
       try {
-        const res = await api.queryItems({ filter: f, sort: s, page: p, pageSize: ps });
+        const res = await api.queryItems({ filter: f, sort: s, page: p, pageSize: ps }, controller.signal);
+        if (controller.signal.aborted) return;
         setQueryResult(res);
         setSearchError(null);
       } catch (err) {
+        if (isAbortError(err)) return;
         if (err instanceof ApiError && err.field === 'search') {
           setSearchError(err.message);
         } else {
           notify(err instanceof Error ? err.message : '查询失败');
         }
       } finally {
-        setLoadingQuery(false);
+        if (queryAbortRef.current === controller) {
+          setLoadingQuery(false);
+        }
       }
     },
     [notify]
   );
 
   useEffect(() => {
-    loadOverview();
+    const controller = new AbortController();
+    void loadOverview(controller.signal);
+    return () => controller.abort();
   }, [loadOverview]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      runQuery(filter, sort, page, pageSize);
+      void runQuery(filter, sort, page, pageSize);
     }, 120);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      queryAbortRef.current?.abort();
+    };
   }, [filter, sort, page, pageSize, runQuery]);
 
   const handleRefreshAll = useCallback(async () => {
@@ -124,14 +189,17 @@ export function App() {
     try {
       const ov = await api.refreshScan();
       setOverview(ov);
-      await runQuery(filter, sort, page, pageSize);
+      const { filter: f, sort: s, page: p, pageSize: ps } = latestRef.current;
+      await runQuery(f, s, p, ps);
       notify(`全量刷新完成（${ov.stats.totalItems} 项，耗时 ${ov.scanDurationMs} ms）`);
     } catch (err) {
-      notify(err instanceof Error ? err.message : '刷新失败');
+      if (!isAbortError(err)) {
+        notify(err instanceof Error ? err.message : '刷新失败');
+      }
     } finally {
       setLoadingOverview(false);
     }
-  }, [filter, sort, page, pageSize, runQuery, notify]);
+  }, [runQuery, notify]);
 
   const handleRefreshVolume = useCallback(
     async (volumeRoot: string) => {
@@ -139,29 +207,34 @@ export function App() {
       try {
         const ov = await api.refreshScan(volumeRoot);
         setOverview(ov);
-        await runQuery(filter, sort, page, pageSize);
+        const { filter: f, sort: s, page: p, pageSize: ps } = latestRef.current;
+        await runQuery(f, s, p, ps);
         notify(`卷 ${volumeRoot} 刷新完成`);
       } catch (err) {
-        notify(err instanceof Error ? err.message : '刷新卷失败');
+        if (!isAbortError(err)) {
+          notify(err instanceof Error ? err.message : '刷新卷失败');
+        }
       } finally {
         setRefreshingVolume(null);
       }
     },
-    [filter, sort, page, pageSize, runQuery, notify]
+    [runQuery, notify]
   );
 
   const handleAfterMutation = useCallback(async () => {
     setSelectedIds(new Set());
     setSelectedAllBytes(null);
+    lastSelectedIdxRef.current = null;
     setInspectedItem(null);
     try {
       const ov = await api.getOverview();
       setOverview(ov);
-      await runQuery(filter, sort, page, pageSize);
+      const { filter: f, sort: s, page: p, pageSize: ps } = latestRef.current;
+      await runQuery(f, s, p, ps);
     } catch {
       // ignore
     }
-  }, [filter, sort, page, pageSize, runQuery]);
+  }, [runQuery]);
 
   const updateFilter = useCallback((next: ItemFilter) => {
     setActivePresetId(null);
@@ -176,53 +249,52 @@ export function App() {
     setPage(1);
   }, []);
 
-  const items = queryResult?.items ?? [];
-
-  const handleToggleRowSelect = useCallback(
-    (itemId: string, idx: number, shiftKey: boolean) => {
-      setSelectedAllBytes(null);
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        if (shiftKey && lastSelectedIdx !== null && items.length > 0) {
-          const [start, end] = [Math.min(lastSelectedIdx, idx), Math.max(lastSelectedIdx, idx)];
-          for (let i = start; i <= end; i++) {
-            if (items[i]) next.add(items[i].id);
-          }
-        } else {
-          if (next.has(itemId)) next.delete(itemId);
-          else next.add(itemId);
-        }
-        return next;
-      });
-      setLastSelectedIdx(idx);
-    },
-    [items, lastSelectedIdx]
-  );
-
-  const handleToggleSelectAllPage = useCallback(() => {
+  const handleToggleRowSelect = useCallback((itemId: string, idx: number, shiftKey: boolean) => {
     setSelectedAllBytes(null);
-    const allSelected = items.length > 0 && items.every((i) => selectedIds.has(i.id));
+    const currentItems = latestRef.current.items;
+    const prevIdx = lastSelectedIdxRef.current;
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      if (allSelected) {
-        items.forEach((i) => next.delete(i.id));
+      if (shiftKey && prevIdx !== null && currentItems.length > 0) {
+        const [start, end] = [Math.min(prevIdx, idx), Math.max(prevIdx, idx)];
+        for (let i = start; i <= end; i++) {
+          if (currentItems[i]) next.add(currentItems[i].id);
+        }
       } else {
-        items.forEach((i) => next.add(i.id));
+        if (next.has(itemId)) next.delete(itemId);
+        else next.add(itemId);
       }
       return next;
     });
-  }, [items, selectedIds]);
+    lastSelectedIdxRef.current = idx;
+  }, []);
+
+  const handleToggleSelectAllPage = useCallback(() => {
+    setSelectedAllBytes(null);
+    const currentItems = latestRef.current.items;
+    setSelectedIds((prev) => {
+      const allSelected = currentItems.length > 0 && currentItems.every((i) => prev.has(i.id));
+      const next = new Set(prev);
+      if (allSelected) {
+        currentItems.forEach((i) => next.delete(i.id));
+      } else {
+        currentItems.forEach((i) => next.add(i.id));
+      }
+      return next;
+    });
+  }, []);
 
   const handleSelectAllMatching = useCallback(async () => {
     try {
-      const res = await api.selectAllIds(filter, sort);
+      const { filter: f, sort: s } = latestRef.current;
+      const res = await api.selectAllIds(f, s);
       setSelectedIds(new Set(res.ids));
       setSelectedAllBytes(res.totalSizeBytes);
       notify(`已全选当前筛选的全部 ${res.totalCount.toLocaleString()} 项`);
     } catch (err) {
       notify(err instanceof Error ? err.message : '全选失败');
     }
-  }, [filter, sort, notify]);
+  }, [notify]);
 
   const selectedBytesEstimate = useMemo(() => {
     if (selectedAllBytes !== null) return selectedAllBytes;
@@ -238,7 +310,7 @@ export function App() {
     return matchedInPage === selectedIds.size ? sum : null;
   }, [items, selectedIds, selectedAllBytes]);
 
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts registered once for the app lifetime.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -247,21 +319,23 @@ export function App() {
 
       if (e.key === 'F5') {
         e.preventDefault();
-        handleRefreshAll();
+        void handleRefreshAll();
         return;
       }
 
+      const { modalMode: activeModal, inspectedItem: activeInspected, selectedIds: activeSelected } = latestRef.current;
+
       if (e.key === 'Escape') {
-        if (modalMode) setModalMode(null);
-        else if (inspectedItem) setInspectedItem(null);
-        else if (selectedIds.size > 0) {
+        if (activeModal) setModalMode(null);
+        else if (activeInspected) setInspectedItem(null);
+        else if (activeSelected.size > 0) {
           setSelectedIds(new Set());
           setSelectedAllBytes(null);
         }
         return;
       }
 
-      if (isInput || modalMode) return;
+      if (isInput || activeModal) return;
 
       if (e.key === '/') {
         e.preventDefault();
@@ -269,15 +343,15 @@ export function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault();
         handleToggleSelectAllPage();
-      } else if (e.key === 'Delete' && selectedIds.size > 0) {
+      } else if (e.key === 'Delete' && activeSelected.size > 0) {
         e.preventDefault();
-        setModalMode({ type: 'delete', ids: Array.from(selectedIds) });
+        setModalMode({ type: 'delete', ids: Array.from(activeSelected) });
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modalMode, inspectedItem, selectedIds, handleRefreshAll, handleToggleSelectAllPage]);
+  }, [handleRefreshAll, handleToggleSelectAllPage]);
 
   const availableFileSystems = useMemo(() => {
     if (!overview) return [];
@@ -292,86 +366,128 @@ export function App() {
     ? overview.stats.orphanICount + overview.stats.orphanRCount + overview.stats.corruptedICount
     : 0;
 
-  const toggleVolume = (volumeRoot: string) => {
-    const cur = new Set(filter.volumes ?? []);
-    if (cur.has(volumeRoot)) cur.delete(volumeRoot);
-    else cur.add(volumeRoot);
-    updateFilter({ ...filter, volumes: cur.size > 0 ? Array.from(cur) : undefined });
-  };
+  const toggleVolume = useCallback(
+    (volumeRoot: string) => {
+      const curFilter = latestRef.current.filter;
+      const cur = new Set(curFilter.volumes ?? []);
+      if (cur.has(volumeRoot)) cur.delete(volumeRoot);
+      else cur.add(volumeRoot);
+      updateFilter({ ...curFilter, volumes: cur.size > 0 ? Array.from(cur) : undefined });
+    },
+    [updateFilter]
+  );
 
-  const toggleSid = (sid: string) => {
-    const cur = new Set(filter.sids ?? []);
-    if (cur.has(sid)) cur.delete(sid);
-    else cur.add(sid);
-    updateFilter({ ...filter, sids: cur.size > 0 ? Array.from(cur) : undefined });
-  };
+  const toggleSid = useCallback(
+    (sid: string) => {
+      const curFilter = latestRef.current.filter;
+      const cur = new Set(curFilter.sids ?? []);
+      if (cur.has(sid)) cur.delete(sid);
+      else cur.add(sid);
+      updateFilter({ ...curFilter, sids: cur.size > 0 ? Array.from(cur) : undefined });
+    },
+    [updateFilter]
+  );
 
-  const applyAgeFilter = (ageKey: string) => {
-    const now = new Date();
-    const daysAgoIso = (d: number) => new Date(now.getTime() - d * 86400_000).toISOString();
-    const base: ItemFilter = {
-      ...filter,
-      deletedWithinDays: null,
-      deletedOlderThanDays: null,
-      deletedAfterUtc: null,
-      deletedBeforeUtc: null
-    };
-    if (ageKey === '1d') base.deletedWithinDays = 1;
-    else if (ageKey === '7d') {
-      base.deletedAfterUtc = daysAgoIso(7);
-      base.deletedBeforeUtc = daysAgoIso(1);
-    } else if (ageKey === '30d') {
-      base.deletedAfterUtc = daysAgoIso(30);
-      base.deletedBeforeUtc = daysAgoIso(7);
-    } else if (ageKey === '90d') {
-      base.deletedAfterUtc = daysAgoIso(90);
-      base.deletedBeforeUtc = daysAgoIso(30);
-    } else if (ageKey === '90d+') {
-      base.deletedOlderThanDays = 90;
-    }
-    updateFilter(base);
-  };
+  const handleSelectVolume = useCallback(
+    (vol: string) => {
+      updateFilter({ ...latestRef.current.filter, volumes: [vol] });
+    },
+    [updateFilter]
+  );
 
-  const handleQuickColumnSort = (field: string, shiftKey: boolean) => {
-    const existingIdx = sort.findIndex((s) => s.field.toLowerCase() === field.toLowerCase());
-    if (shiftKey) {
-      if (existingIdx >= 0) {
-        const next = sort.map((s, i) =>
-          i === existingIdx ? { ...s, direction: s.direction === 'asc' ? ('desc' as const) : ('asc' as const) } : s
-        );
-        updateSort(next);
-      } else {
-        updateSort([...sort, { field, direction: 'desc' }]);
+  const handleSelectSid = useCallback(
+    (sid: string) => {
+      updateFilter({ ...latestRef.current.filter, sids: [sid] });
+    },
+    [updateFilter]
+  );
+
+  const handleSelectExtension = useCallback(
+    (ext: string) => {
+      updateFilter({ ...latestRef.current.filter, includeExtensions: [ext] });
+    },
+    [updateFilter]
+  );
+
+  const applyAgeFilter = useCallback(
+    (ageKey: string) => {
+      const now = new Date();
+      const daysAgoIso = (d: number) => new Date(now.getTime() - d * 86400_000).toISOString();
+      const base: ItemFilter = {
+        ...latestRef.current.filter,
+        deletedWithinDays: null,
+        deletedOlderThanDays: null,
+        deletedAfterUtc: null,
+        deletedBeforeUtc: null
+      };
+      if (ageKey === '1d') base.deletedWithinDays = 1;
+      else if (ageKey === '7d') {
+        base.deletedAfterUtc = daysAgoIso(7);
+        base.deletedBeforeUtc = daysAgoIso(1);
+      } else if (ageKey === '30d') {
+        base.deletedAfterUtc = daysAgoIso(30);
+        base.deletedBeforeUtc = daysAgoIso(7);
+      } else if (ageKey === '90d') {
+        base.deletedAfterUtc = daysAgoIso(90);
+        base.deletedBeforeUtc = daysAgoIso(30);
+      } else if (ageKey === '90d+') {
+        base.deletedOlderThanDays = 90;
       }
-    } else {
-      if (existingIdx === 0 && sort.length === 1) {
-        updateSort([{ field, direction: sort[0].direction === 'asc' ? 'desc' : 'asc' }]);
+      updateFilter(base);
+    },
+    [updateFilter]
+  );
+
+  const handleQuickColumnSort = useCallback(
+    (field: string, shiftKey: boolean) => {
+      const curSort = latestRef.current.sort;
+      const existingIdx = curSort.findIndex((s) => s.field.toLowerCase() === field.toLowerCase());
+      if (shiftKey) {
+        if (existingIdx >= 0) {
+          const next = curSort.map((s, i) =>
+            i === existingIdx ? { ...s, direction: s.direction === 'asc' ? ('desc' as const) : ('asc' as const) } : s
+          );
+          updateSort(next);
+        } else {
+          updateSort([...curSort, { field, direction: 'desc' }]);
+        }
       } else {
-        updateSort([{ field, direction: field === 'originalName' || field === 'originalPath' ? 'asc' : 'desc' }]);
+        if (existingIdx === 0 && curSort.length === 1) {
+          updateSort([{ field, direction: curSort[0].direction === 'asc' ? 'desc' : 'asc' }]);
+        } else {
+          updateSort([{ field, direction: field === 'originalName' || field === 'originalPath' ? 'asc' : 'desc' }]);
+        }
       }
-    }
-  };
+    },
+    [updateSort]
+  );
 
-  const handleApplyPreset = (preset: PresetDefinition) => {
-    setFilter(preset.filter ?? {});
-    setSort(preset.sort?.length ? preset.sort : DEFAULT_SORT);
-    setActivePresetId(preset.id);
-    setPage(1);
-    notify(`已应用方案：${preset.name}`);
-  };
+  const handleApplyPreset = useCallback(
+    (preset: PresetDefinition) => {
+      setFilter(preset.filter ?? {});
+      setSort(preset.sort?.length ? preset.sort : DEFAULT_SORT);
+      setActivePresetId(preset.id);
+      setPage(1);
+      notify(`已应用方案：${preset.name}`);
+    },
+    [notify]
+  );
 
-  const handleDeletePreset = async (preset: PresetDefinition) => {
-    try {
-      await api.deletePreset(preset.id);
-      setPresets((prev) => prev.filter((p) => p.id !== preset.id));
-      if (activePresetId === preset.id) setActivePresetId(null);
-      notify(`已删除自定义方案：${preset.name}`);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '删除方案失败');
-    }
-  };
+  const handleDeletePreset = useCallback(
+    async (preset: PresetDefinition) => {
+      try {
+        await api.deletePreset(preset.id);
+        setPresets((prev) => prev.filter((p) => p.id !== preset.id));
+        setActivePresetId((prev) => (prev === preset.id ? null : prev));
+        notify(`已删除自定义方案：${preset.name}`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '删除方案失败');
+      }
+    },
+    [notify]
+  );
 
-  const handleItemMeasured = (itemId: string, actualBytes: number, childCount: number) => {
+  const handleItemMeasured = useCallback((itemId: string, actualBytes: number, childCount: number) => {
     setQueryResult((prev) =>
       prev
         ? {
@@ -385,29 +501,34 @@ export function App() {
     setInspectedItem((prev) =>
       prev && prev.id === itemId ? { ...prev, actualDiskSizeBytes: actualBytes, childItemCount: childCount } : prev
     );
-  };
+  }, []);
 
-  const handleExport = async (format: 'csv' | 'json') => {
-    try {
-      await api.exportItems(format, filter, sort);
-      notify(`已导出当前筛选结果为 ${format.toUpperCase()}`);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '导出失败');
-    }
-  };
+  const handleExport = useCallback(
+    async (format: 'csv' | 'json') => {
+      try {
+        const { filter: f, sort: s } = latestRef.current;
+        await api.exportItems(format, f, s);
+        notify(`已导出当前筛选结果为 ${format.toUpperCase()}`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '导出失败');
+      }
+    },
+    [notify]
+  );
 
   const handleRequestElevate = useCallback(() => {
-    if (!overview) return;
-    if (overview.isAdministrator) {
+    const ov = latestRef.current.overview;
+    if (!ov) return;
+    if (ov.isAdministrator) {
       notify('当前已经以管理员权限运行');
       return;
     }
-    if (!overview.canElevateRestart) {
+    if (!ov.canElevateRestart) {
       notify('当前进程未使用默认命令行 Wrapper 启动，无法自动提权重启');
       return;
     }
-    setModalMode({ type: 'elevating', previousInstanceId: overview.instanceId });
-  }, [overview, notify]);
+    setModalMode({ type: 'elevating', previousInstanceId: ov.instanceId });
+  }, [notify]);
 
   const handleElevationReconnected = useCallback(
     async (status: SystemStatus) => {
@@ -418,7 +539,8 @@ export function App() {
         try {
           const ov = await api.refreshScan();
           setOverview(ov);
-          await runQuery(filter, sort, page, pageSize);
+          const { filter: f, sort: s, page: p, pageSize: ps } = latestRef.current;
+          await runQuery(f, s, p, ps);
           notify(`已切换为管理员权限并完成全量重扫（${ov.stats.totalItems} 项）`);
         } catch (err) {
           notify(err instanceof Error ? err.message : '提权后刷新失败');
@@ -436,8 +558,51 @@ export function App() {
         notify('已重新连接到服务');
       }
     },
-    [filter, sort, page, pageSize, runQuery, loadOverview, notify]
+    [runQuery, loadOverview, notify]
   );
+
+  // Stable UI callbacks so React.memo children skip unnecessary re-renders
+  const handleToggleStats = useCallback(() => setShowStats((v) => !v), []);
+  const handleOpenAuditLog = useCallback(() => setModalMode({ type: 'audit' }), []);
+  const handleOpenShortcuts = useCallback(() => setModalMode({ type: 'shortcuts' }), []);
+  const handleCreatePreset = useCallback(() => setModalMode({ type: 'preset', editing: null }), []);
+  const handleEditPreset = useCallback((p: PresetDefinition) => setModalMode({ type: 'preset', editing: p }), []);
+  const handleResetAll = useCallback(() => {
+    setFilter({});
+    setSort(DEFAULT_SORT);
+    setActivePresetId(null);
+    setPage(1);
+    setSearchError(null);
+  }, []);
+  const handleQuickAnomalies = useCallback(() => {
+    updateFilter({
+      ...latestRef.current.filter,
+      healthStatuses: ['orphan_i', 'orphan_r', 'corrupted_i']
+    });
+  }, [updateFilter]);
+  const handleClearSelection = useCallback(() => {
+    setSelectedIds(new Set());
+    setSelectedAllBytes(null);
+    lastSelectedIdxRef.current = null;
+  }, []);
+  const handleRestoreSelected = useCallback(() => {
+    setModalMode({ type: 'restore', ids: Array.from(latestRef.current.selectedIds) });
+  }, []);
+  const handleExtractSelected = useCallback(() => {
+    setModalMode({ type: 'extract', ids: Array.from(latestRef.current.selectedIds) });
+  }, []);
+  const handleDeleteSelected = useCallback(() => {
+    setModalMode({ type: 'delete', ids: Array.from(latestRef.current.selectedIds) });
+  }, []);
+  const handleOpenOrphanCleanup = useCallback(() => setModalMode({ type: 'orphan_cleanup' }), []);
+  const handleChangePageSize = useCallback((sz: number) => {
+    setPageSize(sz);
+    setPage(1);
+  }, []);
+  const handleCloseDrawer = useCallback(() => setInspectedItem(null), []);
+  const handleDrawerRestore = useCallback((it: RecycleItem) => setModalMode({ type: 'restore', ids: [it.id] }), []);
+  const handleDrawerExtract = useCallback((it: RecycleItem) => setModalMode({ type: 'extract', ids: [it.id] }), []);
+  const handleDrawerDelete = useCallback((it: RecycleItem) => setModalMode({ type: 'delete', ids: [it.id] }), []);
 
   const canElevateRestart = Boolean(overview?.canElevateRestart);
 
@@ -447,10 +612,10 @@ export function App() {
         overview={overview}
         loading={loadingOverview}
         showStats={showStats}
-        onToggleStats={() => setShowStats((v) => !v)}
+        onToggleStats={handleToggleStats}
         onRefreshAll={handleRefreshAll}
-        onOpenAuditLog={() => setModalMode({ type: 'audit' })}
-        onOpenShortcuts={() => setModalMode({ type: 'shortcuts' })}
+        onOpenAuditLog={handleOpenAuditLog}
+        onOpenShortcuts={handleOpenShortcuts}
         onRequestElevate={handleRequestElevate}
       />
 
@@ -498,18 +663,19 @@ export function App() {
 
       <div className="workspace-body">
         <SidebarNav
-          volumes={overview?.volumes ?? []}
-          userBins={overview?.userBins ?? []}
+          volumes={overview?.volumes ?? EMPTY_VOLUMES}
+          userBins={overview?.userBins ?? EMPTY_USER_BINS}
           presets={presets}
-          filter={filter}
+          selectedVolumesList={filter.volumes}
+          selectedSidsList={filter.sids}
           activePresetId={activePresetId}
           refreshingVolume={refreshingVolume}
           onToggleVolume={toggleVolume}
           onRefreshVolume={handleRefreshVolume}
           onToggleSid={toggleSid}
           onApplyPreset={handleApplyPreset}
-          onCreatePreset={() => setModalMode({ type: 'preset', editing: null })}
-          onEditPreset={(p) => setModalMode({ type: 'preset', editing: p })}
+          onCreatePreset={handleCreatePreset}
+          onEditPreset={handleEditPreset}
           onDeletePreset={handleDeletePreset}
         />
 
@@ -517,9 +683,9 @@ export function App() {
           {showStats && overview && (
             <StatsPanel
               stats={overview.stats}
-              onSelectVolume={(vol) => updateFilter({ ...filter, volumes: [vol] })}
-              onSelectSid={(sid) => updateFilter({ ...filter, sids: [sid] })}
-              onSelectExtension={(ext) => updateFilter({ ...filter, includeExtensions: [ext] })}
+              onSelectVolume={handleSelectVolume}
+              onSelectSid={handleSelectSid}
+              onSelectExtension={handleSelectExtension}
               onSelectAge={applyAgeFilter}
             />
           )}
@@ -532,20 +698,9 @@ export function App() {
             searchInputRef={searchInputRef}
             onChangeFilter={updateFilter}
             onChangeSort={updateSort}
-            onResetAll={() => {
-              setFilter({});
-              setSort(DEFAULT_SORT);
-              setActivePresetId(null);
-              setPage(1);
-              setSearchError(null);
-            }}
-            onSavePreset={() => setModalMode({ type: 'preset', editing: null })}
-            onQuickAnomalies={() =>
-              updateFilter({
-                ...filter,
-                healthStatuses: ['orphan_i', 'orphan_r', 'corrupted_i']
-              })
-            }
+            onResetAll={handleResetAll}
+            onSavePreset={handleCreatePreset}
+            onQuickAnomalies={handleQuickAnomalies}
           />
 
           <BatchActionBar
@@ -557,14 +712,11 @@ export function App() {
             anomalyCount={anomalyCount}
             onSelectPage={handleToggleSelectAllPage}
             onSelectAllMatching={handleSelectAllMatching}
-            onClearSelection={() => {
-              setSelectedIds(new Set());
-              setSelectedAllBytes(null);
-            }}
-            onRestoreSelected={() => setModalMode({ type: 'restore', ids: Array.from(selectedIds) })}
-            onExtractSelected={() => setModalMode({ type: 'extract', ids: Array.from(selectedIds) })}
-            onDeleteSelected={() => setModalMode({ type: 'delete', ids: Array.from(selectedIds) })}
-            onOpenOrphanCleanup={() => setModalMode({ type: 'orphan_cleanup' })}
+            onClearSelection={handleClearSelection}
+            onRestoreSelected={handleRestoreSelected}
+            onExtractSelected={handleExtractSelected}
+            onDeleteSelected={handleDeleteSelected}
+            onOpenOrphanCleanup={handleOpenOrphanCleanup}
             onExport={handleExport}
           />
 
@@ -583,10 +735,7 @@ export function App() {
             onInspectItem={setInspectedItem}
             onQuickColumnSort={handleQuickColumnSort}
             onChangePage={setPage}
-            onChangePageSize={(sz) => {
-              setPageSize(sz);
-              setPage(1);
-            }}
+            onChangePageSize={handleChangePageSize}
           />
         </main>
 
@@ -594,12 +743,12 @@ export function App() {
           <DetailDrawer
             item={inspectedItem}
             canElevateRestart={canElevateRestart}
-            onClose={() => setInspectedItem(null)}
+            onClose={handleCloseDrawer}
             onNotify={notify}
             onItemMeasured={handleItemMeasured}
-            onActionRestore={(it) => setModalMode({ type: 'restore', ids: [it.id] })}
-            onActionExtract={(it) => setModalMode({ type: 'extract', ids: [it.id] })}
-            onActionDelete={(it) => setModalMode({ type: 'delete', ids: [it.id] })}
+            onActionRestore={handleDrawerRestore}
+            onActionExtract={handleDrawerExtract}
+            onActionDelete={handleDrawerDelete}
             onRequestElevate={handleRequestElevate}
           />
         )}

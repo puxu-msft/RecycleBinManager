@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.IO.Compression;
 using System.Text;
@@ -105,6 +106,22 @@ internal sealed class BoundedRingBuffer<T>
         }
         return false;
     }
+
+    public bool TryFindLastMatch(Predicate<T> match, out T result)
+    {
+        for (int i = _count - 1; i >= 0; i--)
+        {
+            int idx = (_head + i) % _buffer.Length;
+            var candidate = _buffer[idx];
+            if (match(candidate))
+            {
+                result = candidate;
+                return true;
+            }
+        }
+        result = default!;
+        return false;
+    }
 }
 
 public interface IAuditLogStore : IDisposable
@@ -130,6 +147,30 @@ public interface IAuditLogStore : IDisposable
     AuditRecordDetailResponse? GetDetail(string auditId, string? search = null);
     byte[]? ExportJson(string auditId);
     byte[]? ExportCsv(string auditId);
+
+    async Task<bool> TryExportJsonToStreamAsync(
+        string auditId,
+        Func<Stream> openDestination,
+        CancellationToken cancellationToken = default)
+    {
+        var bytes = ExportJson(auditId);
+        if (bytes is null) return false;
+        var dest = openDestination();
+        await dest.WriteAsync(bytes, cancellationToken);
+        return true;
+    }
+
+    async Task<bool> TryExportCsvToStreamAsync(
+        string auditId,
+        Func<Stream> openDestination,
+        CancellationToken cancellationToken = default)
+    {
+        var bytes = ExportCsv(auditId);
+        if (bytes is null) return false;
+        var dest = openDestination();
+        await dest.WriteAsync(bytes, cancellationToken);
+        return true;
+    }
 }
 
 public sealed class AuditLogStore : IAuditLogStore
@@ -393,56 +434,40 @@ public sealed class AuditLogStore : IAuditLogStore
     {
         Flush();
 
-        var allSummaries = LoadSummariesFromDisk(request.FromUtc, request.ToUtc);
+        HashSet<AuditOperationType>? opSet = request.OperationTypes is { Count: > 0 }
+            ? request.OperationTypes.ToHashSet()
+            : null;
+        HashSet<AuditRecordStatus>? statusSet = request.Statuses is { Count: > 0 }
+            ? request.Statuses.ToHashSet()
+            : null;
+        string? keyword = string.IsNullOrWhiteSpace(request.Search) ? null : request.Search.Trim();
 
-        IEnumerable<AuditRecordSummary> filtered = allSummaries;
+        // Stream index files and apply all filters inline so non-matching history is never retained in memory.
+        var matched = LoadFilteredSummariesFromDisk(
+            request.FromUtc,
+            request.ToUtc,
+            opSet,
+            statusSet,
+            keyword);
 
-        if (request.OperationTypes is { Count: > 0 })
+        matched.Sort(static (a, b) =>
         {
-            var opSet = request.OperationTypes.ToHashSet();
-            filtered = filtered.Where(s => opSet.Contains(s.OperationType));
-        }
-
-        if (request.Statuses is { Count: > 0 })
-        {
-            var statusSet = request.Statuses.ToHashSet();
-            filtered = filtered.Where(s => statusSet.Contains(s.Status));
-        }
-
-        if (request.FromUtc.HasValue)
-        {
-            filtered = filtered.Where(s => s.StartedAtUtc >= request.FromUtc.Value);
-        }
-
-        if (request.ToUtc.HasValue)
-        {
-            filtered = filtered.Where(s => s.StartedAtUtc <= request.ToUtc.Value);
-        }
-
-        if (!string.IsNullOrWhiteSpace(request.Search))
-        {
-            var keyword = request.Search.Trim();
-            filtered = filtered.Where(s => SummaryMatchesKeyword(s, keyword) || DetailTreeMatchesKeyword(s, keyword));
-        }
-
-        var ordered = filtered
-            .OrderByDescending(s => s.StartedAtUtc)
-            .ThenByDescending(s => s.AuditId, StringComparer.Ordinal)
-            .ToList();
+            int cmp = b.StartedAtUtc.CompareTo(a.StartedAtUtc);
+            return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(b.AuditId, a.AuditId);
+        });
 
         var pageSize = Math.Clamp(request.PageSize <= 0 ? 50 : request.PageSize, 1, 500);
-        var totalPages = Math.Max(1, (int)Math.Ceiling(ordered.Count / (double)pageSize));
+        var totalPages = Math.Max(1, (int)Math.Ceiling(matched.Count / (double)pageSize));
         var page = Math.Clamp(request.Page <= 0 ? 1 : request.Page, 1, totalPages);
 
-        var pageItems = ordered
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize)
-            .ToList();
+        int offset = (page - 1) * pageSize;
+        int take = Math.Min(pageSize, Math.Max(0, matched.Count - offset));
+        var pageItems = take > 0 ? matched.GetRange(offset, take) : [];
 
         return new AuditQueryResponse
         {
             Items = pageItems,
-            TotalCount = ordered.Count,
+            TotalCount = matched.Count,
             Page = page,
             PageSize = pageSize,
             TotalPages = totalPages,
@@ -491,6 +516,21 @@ public sealed class AuditLogStore : IAuditLogStore
         return JsonSerializer.SerializeToUtf8Bytes(detail, PrettyJsonOptions);
     }
 
+    public async Task<bool> TryExportJsonToStreamAsync(
+        string auditId,
+        Func<Stream> openDestination,
+        CancellationToken cancellationToken = default)
+    {
+        Flush();
+        var detail = LoadDetailFromDisk(auditId);
+        if (detail is null)
+            return false;
+
+        var dest = openDestination();
+        await JsonSerializer.SerializeAsync(dest, detail, PrettyJsonOptions, cancellationToken);
+        return true;
+    }
+
     public byte[]? ExportCsv(string auditId)
     {
         Flush();
@@ -498,78 +538,25 @@ public sealed class AuditLogStore : IAuditLogStore
         if (detail is null)
             return null;
 
-        var rows = AuditTreeBuilder.FlattenTree(detail);
-        var sb = new StringBuilder();
-        sb.AppendLine("审计ID,操作类型,操作时间(UTC),执行用户,管理员权限,节点类型,是否操作目标,完整逻辑路径,名称,大小(字节),$I记录大小(字节),子文件数,子目录数,子重解析点数,创建时间(UTC),修改时间(UTC),访问时间(UTC),回收站删除时间(UTC),文件属性,重解析点,扩展名,硬链接数,原生标识类型,卷序列号,原生FileId,卷,文件系统,用户SID,账户名,$I/$R键,$I版本,健康状态,执行结果,输出路径,结果消息,需提权,元数据错误");
+        int estimatedCapacity = (int)Math.Min((long)Math.Max(1, detail.Summary.TotalNodeCount) * 280 + 1024, 32L * 1024 * 1024);
+        using var ms = new MemoryStream(estimatedCapacity);
+        AuditTreeBuilder.WriteFlattenedCsvToStream(detail, ms);
+        return ms.ToArray();
+    }
 
-        if (rows.Count == 0)
-        {
-            // E.g. elevate operation with no file tree nodes: emit single operation-level row with exact 37 columns
-            var s = detail.Summary;
-            var cols = new string[37];
-            cols[0] = CsvEscape(s.AuditId);
-            cols[1] = CsvEscape(OpTypeToString(s.OperationType));
-            cols[2] = CsvEscape(s.StartedAtUtc.ToString("O", CultureInfo.InvariantCulture));
-            cols[3] = CsvEscape(s.ActorUser);
-            cols[4] = s.IsAdministrator ? "true" : "false";
-            cols[5] = "operation";
-            cols[6] = "true";
-            cols[9] = "0";
-            cols[32] = CsvEscape(StatusToString(s.Status));
-            cols[34] = CsvEscape(s.RequestParameters?.Message ?? "");
-            cols[35] = s.RequiresElevation ? "true" : "false";
-            sb.AppendLine(string.Join(',', cols));
-        }
-        else
-        {
-            foreach (var r in rows)
-            {
-                sb.Append(CsvEscape(r.AuditId)).Append(',');
-                sb.Append(CsvEscape(OpTypeToString(r.OperationType))).Append(',');
-                sb.Append(CsvEscape(r.StartedAtUtc.ToString("O", CultureInfo.InvariantCulture))).Append(',');
-                sb.Append(CsvEscape(r.ActorUser)).Append(',');
-                sb.Append(r.IsAdministrator ? "true" : "false").Append(',');
-                sb.Append(CsvEscape(NodeKindToString(r.NodeKind))).Append(',');
-                sb.Append(r.IsOperationTarget ? "true" : "false").Append(',');
-                sb.Append(CsvEscape(r.FullLogicalPath)).Append(',');
-                sb.Append(CsvEscape(r.Name)).Append(',');
-                sb.Append(r.SizeBytes.ToString(CultureInfo.InvariantCulture)).Append(',');
-                sb.Append(r.RecordedSizeBytes?.ToString(CultureInfo.InvariantCulture) ?? "").Append(',');
-                sb.Append(r.DescendantFileCount?.ToString(CultureInfo.InvariantCulture) ?? "").Append(',');
-                sb.Append(r.DescendantDirectoryCount?.ToString(CultureInfo.InvariantCulture) ?? "").Append(',');
-                sb.Append(r.DescendantReparsePointCount?.ToString(CultureInfo.InvariantCulture) ?? "").Append(',');
-                sb.Append(CsvEscape(FormatUtc(r.CreatedAtUtc))).Append(',');
-                sb.Append(CsvEscape(FormatUtc(r.LastWriteAtUtc))).Append(',');
-                sb.Append(CsvEscape(FormatUtc(r.LastAccessAtUtc))).Append(',');
-                sb.Append(CsvEscape(FormatUtc(r.DeletedAtUtc))).Append(',');
-                sb.Append(CsvEscape(r.Attributes ?? "")).Append(',');
-                sb.Append(r.IsReparsePoint ? "true" : "false").Append(',');
-                sb.Append(CsvEscape(r.Extension ?? "")).Append(',');
-                sb.Append(r.HardLinkCount?.ToString(CultureInfo.InvariantCulture) ?? "").Append(',');
-                sb.Append(CsvEscape(r.NativeIdentity?.Kind ?? "")).Append(',');
-                sb.Append(CsvEscape(r.NativeIdentity?.VolumeSerialNumber ?? "")).Append(',');
-                sb.Append(CsvEscape(r.NativeIdentity?.FileId ?? "")).Append(',');
-                sb.Append(CsvEscape(r.VolumeRoot ?? "")).Append(',');
-                sb.Append(CsvEscape(r.FileSystem ?? "")).Append(',');
-                sb.Append(CsvEscape(r.Sid ?? "")).Append(',');
-                sb.Append(CsvEscape(r.AccountName ?? "")).Append(',');
-                sb.Append(CsvEscape(r.RecycleKey ?? "")).Append(',');
-                sb.Append(r.IFileVersion?.ToString(CultureInfo.InvariantCulture) ?? "").Append(',');
-                sb.Append(CsvEscape(r.HealthStatus.HasValue ? HealthToString(r.HealthStatus.Value) : "")).Append(',');
-                sb.Append(CsvEscape(r.ResultStatus ?? "")).Append(',');
-                sb.Append(CsvEscape(r.OutputPath ?? "")).Append(',');
-                sb.Append(CsvEscape(r.ResultMessage ?? "")).Append(',');
-                sb.Append(r.RequiresElevation == true ? "true" : (r.RequiresElevation == false ? "false" : "")).Append(',');
-                sb.AppendLine(CsvEscape(r.MetadataError ?? ""));
-            }
-        }
+    public async Task<bool> TryExportCsvToStreamAsync(
+        string auditId,
+        Func<Stream> openDestination,
+        CancellationToken cancellationToken = default)
+    {
+        Flush();
+        var detail = LoadDetailFromDisk(auditId);
+        if (detail is null)
+            return false;
 
-        var bom = Encoding.UTF8.GetPreamble();
-        var body = Encoding.UTF8.GetBytes(sb.ToString());
-        var result = new byte[bom.Length + body.Length];
-        Buffer.BlockCopy(bom, 0, result, 0, bom.Length);
-        Buffer.BlockCopy(body, 0, result, bom.Length, body.Length);
-        return result;
+        var dest = openDestination();
+        await AuditTreeBuilder.WriteFlattenedCsvToStreamAsync(detail, dest, cancellationToken);
+        return true;
     }
 
     public void Dispose()
@@ -649,20 +636,25 @@ public sealed class AuditLogStore : IAuditLogStore
 
         var tempPath = fullPath + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
         long uncompressedBytes;
+        long compressedBytes;
 
         try
         {
-            using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-            using (var gzip = new GZipStream(fs, CompressionLevel.Optimal, leaveOpen: true))
-            using (var counting = new CountingWriteStream(gzip))
+            using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 16384))
             {
-                // Stream-serialize directly through GZipStream -> FileStream without buffering huge JSON in memory
-                JsonSerializer.Serialize(counting, detail, CompactJsonOptions);
-                counting.Flush();
-                uncompressedBytes = counting.BytesWritten;
+                using (var gzip = new GZipStream(fs, CompressionLevel.Optimal, leaveOpen: true))
+                using (var counting = new CountingWriteStream(gzip))
+                {
+                    // Stream-serialize directly through GZipStream -> FileStream without buffering huge JSON in memory
+                    JsonSerializer.Serialize(counting, detail, CompactJsonOptions);
+                    counting.Flush();
+                    uncompressedBytes = counting.BytesWritten;
+                }
+
+                fs.Flush();
+                compressedBytes = fs.Length;
             }
 
-            var compressedBytes = new FileInfo(tempPath).Length;
             File.Move(tempPath, fullPath, overwrite: true);
             return (uncompressedBytes, compressedBytes);
         }
@@ -681,17 +673,37 @@ public sealed class AuditLogStore : IAuditLogStore
     {
         try
         {
-            var summaries = LoadSummariesFromDisk(null, null);
-            var recent = summaries
-                .OrderBy(s => s.StartedAtUtc)
-                .ThenBy(s => s.AuditId, StringComparer.Ordinal)
-                .TakeLast(_recentSummaries.Capacity);
+            if (!Directory.Exists(_indexDir))
+                return;
 
+            var capacity = _recentSummaries.Capacity;
+            var files = GetOrderedIndexFilesDescending();
+            var collected = new List<AuditRecordSummary>(Math.Min(capacity, 512));
+            var seenIds = new HashSet<string>(StringComparer.Ordinal);
+
+            // Read newest months first and stop once the bounded ring buffer capacity is satisfied.
+            foreach (var file in files)
+            {
+                ReadSummariesFromSingleFile(file, seenIds, summary => collected.Add(summary));
+                if (collected.Count >= capacity)
+                    break;
+            }
+
+            if (collected.Count == 0)
+                return;
+
+            collected.Sort(static (a, b) =>
+            {
+                int cmp = a.StartedAtUtc.CompareTo(b.StartedAtUtc);
+                return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.AuditId, b.AuditId);
+            });
+
+            int start = Math.Max(0, collected.Count - capacity);
             lock (_bufferLock)
             {
-                foreach (var item in recent)
+                for (int i = start; i < collected.Count; i++)
                 {
-                    _recentSummaries.PushOverwriteOldest(item);
+                    _recentSummaries.PushOverwriteOldest(collected[i]);
                 }
             }
         }
@@ -701,7 +713,56 @@ public sealed class AuditLogStore : IAuditLogStore
         }
     }
 
-    private List<AuditRecordSummary> LoadSummariesFromDisk(DateTimeOffset? fromUtc, DateTimeOffset? toUtc)
+    private List<string> GetOrderedIndexFilesDescending()
+    {
+        var files = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(_indexDir, "*.jsonl"))
+        {
+            files.Add(file);
+        }
+        files.Sort(static (a, b) =>
+            StringComparer.Ordinal.Compare(Path.GetFileNameWithoutExtension(b), Path.GetFileNameWithoutExtension(a)));
+        return files;
+    }
+
+    private static void ReadSummariesFromSingleFile(
+        string filePath,
+        HashSet<string> seenIds,
+        Action<AuditRecordSummary> onSummary)
+    {
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 16384);
+            using var sr = new StreamReader(fs, Encoding.UTF8);
+            while (sr.ReadLine() is { } line)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                try
+                {
+                    var summary = JsonSerializer.Deserialize<AuditRecordSummary>(line, CompactJsonOptions);
+                    if (summary is not null && seenIds.Add(summary.AuditId))
+                    {
+                        onSummary(summary);
+                    }
+                }
+                catch
+                {
+                    // Skip corrupted line without losing remaining index entries
+                }
+            }
+        }
+        catch
+        {
+            // Ignore transient read error on a single file
+        }
+    }
+
+    private List<AuditRecordSummary> LoadFilteredSummariesFromDisk(
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc,
+        HashSet<AuditOperationType>? opSet,
+        HashSet<AuditRecordStatus>? statusSet,
+        string? keyword)
     {
         if (!Directory.Exists(_indexDir))
             return [];
@@ -709,10 +770,7 @@ public sealed class AuditLogStore : IAuditLogStore
         string? fromMonth = fromUtc?.ToUniversalTime().ToString("yyyy-MM", CultureInfo.InvariantCulture);
         string? toMonth = toUtc?.ToUniversalTime().ToString("yyyy-MM", CultureInfo.InvariantCulture);
 
-        var files = Directory.EnumerateFiles(_indexDir, "*.jsonl")
-            .OrderByDescending(f => Path.GetFileNameWithoutExtension(f), StringComparer.Ordinal)
-            .ToList();
-
+        var files = GetOrderedIndexFilesDescending();
         var results = new List<AuditRecordSummary>();
         var seenIds = new HashSet<string>(StringComparer.Ordinal);
 
@@ -724,34 +782,128 @@ public sealed class AuditLogStore : IAuditLogStore
             if (toMonth is not null && string.CompareOrdinal(monthName, toMonth) > 0)
                 continue;
 
-            try
+            ReadSummariesFromSingleFile(file, seenIds, summary =>
             {
-                using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                using var sr = new StreamReader(fs, Encoding.UTF8);
-                while (sr.ReadLine() is { } line)
-                {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    try
-                    {
-                        var summary = JsonSerializer.Deserialize<AuditRecordSummary>(line, CompactJsonOptions);
-                        if (summary is not null && seenIds.Add(summary.AuditId))
-                        {
-                            results.Add(summary);
-                        }
-                    }
-                    catch
-                    {
-                        // Skip corrupted line without losing remaining index entries
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore transient read error on a single file
-            }
+                if (opSet is not null && !opSet.Contains(summary.OperationType))
+                    return;
+                if (statusSet is not null && !statusSet.Contains(summary.Status))
+                    return;
+                if (fromUtc.HasValue && summary.StartedAtUtc < fromUtc.Value)
+                    return;
+                if (toUtc.HasValue && summary.StartedAtUtc > toUtc.Value)
+                    return;
+                if (keyword is not null &&
+                    !SummaryMatchesKeyword(summary, keyword) &&
+                    !DetailTreeMatchesKeyword(summary, keyword))
+                    return;
+
+                results.Add(summary);
+            });
         }
 
         return results;
+    }
+
+    private AuditRecordSummary? FindSummaryById(string auditId)
+    {
+        lock (_bufferLock)
+        {
+            if (_recentSummaries.TryFindLastMatch(
+                s => string.Equals(s.AuditId, auditId, StringComparison.Ordinal),
+                out var cached))
+            {
+                return cached;
+            }
+        }
+
+        if (!Directory.Exists(_indexDir))
+            return null;
+
+        // Fast path: AuditId begins with yyyyMMdd..., so probe its exact monthly index file first.
+        string? primaryMonthFile = null;
+        if (TryExtractMonthKeyFromAuditId(auditId, out var monthKey))
+        {
+            primaryMonthFile = Path.Combine(_indexDir, $"{monthKey}.jsonl");
+            if (File.Exists(primaryMonthFile))
+            {
+                var found = FindSummaryInSingleFile(primaryMonthFile, auditId);
+                if (found is not null)
+                    return found;
+            }
+        }
+
+        // Fallback: scan remaining index files newest-first, stopping immediately on first match.
+        foreach (var file in GetOrderedIndexFilesDescending())
+        {
+            if (primaryMonthFile is not null && string.Equals(file, primaryMonthFile, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var found = FindSummaryInSingleFile(file, auditId);
+            if (found is not null)
+                return found;
+        }
+
+        return null;
+    }
+
+    private static AuditRecordSummary? FindSummaryInSingleFile(string filePath, string auditId)
+    {
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 16384);
+            using var sr = new StreamReader(fs, Encoding.UTF8);
+            while (sr.ReadLine() is { } line)
+            {
+                if (string.IsNullOrWhiteSpace(line) || !line.Contains(auditId, StringComparison.Ordinal))
+                    continue;
+
+                try
+                {
+                    var summary = JsonSerializer.Deserialize<AuditRecordSummary>(line, CompactJsonOptions);
+                    if (summary is not null && string.Equals(summary.AuditId, auditId, StringComparison.Ordinal))
+                        return summary;
+                }
+                catch
+                {
+                    // Skip corrupted line
+                }
+            }
+        }
+        catch
+        {
+            // Ignore transient file read error
+        }
+
+        return null;
+    }
+
+    private static bool TryExtractMonthKeyFromAuditId(string auditId, out string monthKey)
+    {
+        if (auditId.Length >= 6 &&
+            int.TryParse(auditId.AsSpan(0, 4), out var year) &&
+            int.TryParse(auditId.AsSpan(4, 2), out var month) &&
+            month is >= 1 and <= 12)
+        {
+            monthKey = $"{year:D4}-{month:D2}";
+            return true;
+        }
+        monthKey = string.Empty;
+        return false;
+    }
+
+    private string? ResolveDetailPathForSummary(AuditRecordSummary? summary, string auditId)
+    {
+        if (!string.IsNullOrWhiteSpace(summary?.DetailFile))
+        {
+            return ResolveSafeDetailPath(summary.DetailFile);
+        }
+
+        if (TryExtractMonthKeyFromAuditId(auditId, out var monthKey))
+        {
+            return ResolveSafeDetailPath($"details/{monthKey}/{auditId}.tree.json.gz");
+        }
+
+        return null;
     }
 
     private AuditRecordDetail? LoadDetailFromDisk(string auditId)
@@ -759,28 +911,8 @@ public sealed class AuditLogStore : IAuditLogStore
         if (!IsValidAuditId(auditId))
             return null;
 
-        AuditRecordSummary? summary = null;
-        lock (_bufferLock)
-        {
-            summary = _recentSummaries.SnapshotNewestFirst()
-                .FirstOrDefault(s => string.Equals(s.AuditId, auditId, StringComparison.Ordinal));
-        }
-
-        summary ??= LoadSummariesFromDisk(null, null)
-            .FirstOrDefault(s => string.Equals(s.AuditId, auditId, StringComparison.Ordinal));
-
-        string? detailPath = null;
-        if (!string.IsNullOrWhiteSpace(summary?.DetailFile))
-        {
-            detailPath = ResolveSafeDetailPath(summary.DetailFile);
-        }
-        else if (auditId.Length >= 6 &&
-                 int.TryParse(auditId[..4], out var year) &&
-                 int.TryParse(auditId[4..6], out var month))
-        {
-            var guessedRel = $"details/{year:D4}-{month:D2}/{auditId}.tree.json.gz";
-            detailPath = ResolveSafeDetailPath(guessedRel);
-        }
+        var summary = FindSummaryById(auditId);
+        var detailPath = ResolveDetailPathForSummary(summary, auditId);
 
         if (detailPath is null || !File.Exists(detailPath))
         {
@@ -793,7 +925,7 @@ public sealed class AuditLogStore : IAuditLogStore
 
         try
         {
-            using var fs = new FileStream(detailPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = new FileStream(detailPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 32768);
             using var gzip = new GZipStream(fs, CompressionMode.Decompress);
             var detail = JsonSerializer.Deserialize<AuditRecordDetail>(gzip, CompactJsonOptions);
             if (detail is null)
@@ -862,21 +994,416 @@ public sealed class AuditLogStore : IAuditLogStore
         if (s.TotalNodeCount <= 0)
             return false;
 
-        var detail = LoadDetailFromDisk(s.AuditId);
-        return detail is not null && AuditTreeBuilder.TreeContainsKeyword(detail.Roots, keyword);
+        var detailPath = ResolveDetailPathForSummary(s, s.AuditId);
+        if (detailPath is null || !File.Exists(detailPath))
+            return false;
+
+        return StreamTreeContainsKeyword(detailPath, keyword);
     }
 
-    private static string FormatUtc(DateTimeOffset? value) =>
-        value?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture) ?? "";
-
-    private static string CsvEscape(string? val)
+    private struct StreamSearchNodeFrame
     {
-        if (string.IsNullOrEmpty(val)) return "";
-        if (val.Contains(',') || val.Contains('"') || val.Contains('\n') || val.Contains('\r'))
+        public int ParentPathLen;
+        public int FullPathLen;
+        public bool HasPath;
+        public bool NodeKindSeen;
+        public bool IsPrefix;
+        public bool FieldMatched;
+    }
+
+    private enum ActiveNodeProperty : byte
+    {
+        None,
+        Name,
+        NodeKind,
+        SearchableString,
+        NativeIdentity,
+        Children
+    }
+
+    /// <summary>
+    /// Forward-streams a GZip-compressed audit detail tree with Utf8JsonReader using O(depth) memory
+    /// and pooled byte/char buffers, avoiding AuditRecordDetail deserialization and per-node string allocations.
+    /// </summary>
+    private static bool StreamTreeContainsKeyword(string gzipDetailPath, string keyword)
+    {
+        const int InitialBufferSize = 32768;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(InitialBufferSize);
+        char[] pathBuf = ArrayPool<char>.Shared.Rent(2048);
+        char[] scratchBuf = ArrayPool<char>.Shared.Rent(1024);
+
+        try
         {
-            return "\"" + val.Replace("\"", "\"\"") + "\"";
+            using var fs = new FileStream(gzipDetailPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 16384);
+            using var gzip = new GZipStream(fs, CompressionMode.Decompress);
+
+            int bytesInBuffer = ReadMore(gzip, buffer, 0);
+            bool isFinalBlock = bytesInBuffer == 0;
+            var readerState = new JsonReaderState();
+
+            int topDepth = 0;
+            bool expectingRootsArray = false;
+            bool inRoots = false;
+            bool inNativeIdentity = false;
+            bool inNativeIdentitySearchableProp = false;
+            int unknownNestedDepth = 0;
+            ActiveNodeProperty activeProp = ActiveNodeProperty.None;
+
+            var nodeStack = new List<StreamSearchNodeFrame>(16);
+
+            while (true)
+            {
+                bool found = ProcessChunk(
+                    buffer.AsSpan(0, bytesInBuffer),
+                    isFinalBlock,
+                    ref readerState,
+                    keyword.AsSpan(),
+                    ref pathBuf,
+                    ref scratchBuf,
+                    ref topDepth,
+                    ref expectingRootsArray,
+                    ref inRoots,
+                    ref inNativeIdentity,
+                    ref inNativeIdentitySearchableProp,
+                    ref unknownNestedDepth,
+                    ref activeProp,
+                    nodeStack,
+                    out int consumed,
+                    out bool finishedRoots);
+
+                if (found)
+                    return true;
+                if (finishedRoots || isFinalBlock)
+                    return false;
+
+                int leftover = bytesInBuffer - consumed;
+                if (leftover > 0)
+                {
+                    Buffer.BlockCopy(buffer, consumed, buffer, 0, leftover);
+                }
+
+                if (leftover == buffer.Length)
+                {
+                    var bigger = ArrayPool<byte>.Shared.Rent(buffer.Length * 2);
+                    Buffer.BlockCopy(buffer, 0, bigger, 0, leftover);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = bigger;
+                }
+
+                int read = ReadMore(gzip, buffer, leftover);
+                bytesInBuffer = leftover + read;
+                isFinalBlock = read == 0;
+            }
         }
-        return val;
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            ArrayPool<char>.Shared.Return(pathBuf);
+            ArrayPool<char>.Shared.Return(scratchBuf);
+        }
+    }
+
+    private static int ReadMore(Stream stream, byte[] buffer, int offset)
+    {
+        int totalRead = 0;
+        while (offset + totalRead < buffer.Length)
+        {
+            int n = stream.Read(buffer, offset + totalRead, buffer.Length - offset - totalRead);
+            if (n == 0) break;
+            totalRead += n;
+        }
+        return totalRead;
+    }
+
+    private static ReadOnlySpan<char> CopyReaderStringToScratch(ref Utf8JsonReader reader, ref char[] scratchBuf)
+    {
+        int rawLen = reader.HasValueSequence ? (int)reader.ValueSequence.Length : reader.ValueSpan.Length;
+        if (rawLen == 0) return ReadOnlySpan<char>.Empty;
+
+        if (scratchBuf.Length < rawLen)
+        {
+            ArrayPool<char>.Shared.Return(scratchBuf);
+            scratchBuf = ArrayPool<char>.Shared.Rent(rawLen);
+        }
+
+        int written = reader.CopyString(scratchBuf);
+        return scratchBuf.AsSpan(0, written);
+    }
+
+    private static void EnsureCharCapacity(ref char[] buffer, int required, int preserveLen)
+    {
+        if (buffer.Length >= required) return;
+        var bigger = ArrayPool<char>.Shared.Rent(Math.Max(required, buffer.Length * 2));
+        if (preserveLen > 0)
+            Array.Copy(buffer, 0, bigger, 0, preserveLen);
+        ArrayPool<char>.Shared.Return(buffer);
+        buffer = bigger;
+    }
+
+    private static bool ProcessChunk(
+        ReadOnlySpan<byte> span,
+        bool isFinalBlock,
+        ref JsonReaderState state,
+        ReadOnlySpan<char> keyword,
+        ref char[] pathBuf,
+        ref char[] scratchBuf,
+        ref int topDepth,
+        ref bool expectingRootsArray,
+        ref bool inRoots,
+        ref bool inNativeIdentity,
+        ref bool inNativeIdentitySearchableProp,
+        ref int unknownNestedDepth,
+        ref ActiveNodeProperty activeProp,
+        List<StreamSearchNodeFrame> nodeStack,
+        out int bytesConsumed,
+        out bool finishedRoots)
+    {
+        var reader = new Utf8JsonReader(span, isFinalBlock, state);
+        finishedRoots = false;
+
+        while (reader.Read())
+        {
+            var token = reader.TokenType;
+
+            if (!inRoots)
+            {
+                if (expectingRootsArray)
+                {
+                    expectingRootsArray = false;
+                    if (token == JsonTokenType.StartArray)
+                    {
+                        inRoots = true;
+                        continue;
+                    }
+                    if (token == JsonTokenType.Null)
+                    {
+                        finishedRoots = true;
+                        break;
+                    }
+                }
+
+                if (token == JsonTokenType.StartObject)
+                {
+                    topDepth++;
+                }
+                else if (token == JsonTokenType.EndObject)
+                {
+                    topDepth--;
+                }
+                else if (token == JsonTokenType.PropertyName && topDepth == 1 && reader.ValueTextEquals("roots"u8))
+                {
+                    expectingRootsArray = true;
+                }
+                continue;
+            }
+
+            if (unknownNestedDepth > 0)
+            {
+                if (token is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                    unknownNestedDepth++;
+                else if (token is JsonTokenType.EndObject or JsonTokenType.EndArray)
+                    unknownNestedDepth--;
+                continue;
+            }
+
+            if (inNativeIdentity)
+            {
+                if (token == JsonTokenType.EndObject)
+                {
+                    inNativeIdentity = false;
+                    inNativeIdentitySearchableProp = false;
+                }
+                else if (token == JsonTokenType.PropertyName)
+                {
+                    inNativeIdentitySearchableProp =
+                        reader.ValueTextEquals("fileId"u8) ||
+                        reader.ValueTextEquals("volumeSerialNumber"u8);
+                }
+                else if (token == JsonTokenType.String && inNativeIdentitySearchableProp)
+                {
+                    var valSpan = CopyReaderStringToScratch(ref reader, ref scratchBuf);
+                    if (!valSpan.IsEmpty && valSpan.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+                    {
+                        bytesConsumed = (int)reader.BytesConsumed;
+                        state = reader.CurrentState;
+                        return true;
+                    }
+                    inNativeIdentitySearchableProp = false;
+                }
+                else if (token is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                {
+                    unknownNestedDepth = 1;
+                }
+                continue;
+            }
+
+            switch (token)
+            {
+                case JsonTokenType.StartObject:
+                    if (activeProp == ActiveNodeProperty.NativeIdentity)
+                    {
+                        inNativeIdentity = true;
+                        activeProp = ActiveNodeProperty.None;
+                    }
+                    else if (activeProp == ActiveNodeProperty.None)
+                    {
+                        int parentLen = nodeStack.Count > 0 ? nodeStack[^1].FullPathLen : 0;
+                        nodeStack.Add(new StreamSearchNodeFrame { ParentPathLen = parentLen, FullPathLen = parentLen });
+                    }
+                    else
+                    {
+                        unknownNestedDepth = 1;
+                        activeProp = ActiveNodeProperty.None;
+                    }
+                    break;
+
+                case JsonTokenType.EndObject:
+                    if (nodeStack.Count > 0)
+                    {
+                        var finished = nodeStack[^1];
+                        nodeStack.RemoveAt(nodeStack.Count - 1);
+                        if (!finished.IsPrefix &&
+                            (finished.FieldMatched ||
+                             (finished.HasPath &&
+                              pathBuf.AsSpan(0, finished.FullPathLen).Contains(keyword, StringComparison.OrdinalIgnoreCase))))
+                        {
+                            bytesConsumed = (int)reader.BytesConsumed;
+                            state = reader.CurrentState;
+                            return true;
+                        }
+                    }
+                    activeProp = ActiveNodeProperty.None;
+                    break;
+
+                case JsonTokenType.StartArray:
+                    if (activeProp == ActiveNodeProperty.Children)
+                    {
+                        if (nodeStack.Count > 0)
+                        {
+                            var parentFrame = nodeStack[^1];
+                            if (!parentFrame.IsPrefix &&
+                                (parentFrame.FieldMatched ||
+                                 (parentFrame.NodeKindSeen &&
+                                  parentFrame.HasPath &&
+                                  pathBuf.AsSpan(0, parentFrame.FullPathLen).Contains(keyword, StringComparison.OrdinalIgnoreCase))))
+                            {
+                                bytesConsumed = (int)reader.BytesConsumed;
+                                state = reader.CurrentState;
+                                return true;
+                            }
+                        }
+                        activeProp = ActiveNodeProperty.None;
+                    }
+                    else
+                    {
+                        unknownNestedDepth = 1;
+                        activeProp = ActiveNodeProperty.None;
+                    }
+                    break;
+
+                case JsonTokenType.EndArray:
+                    if (nodeStack.Count == 0)
+                    {
+                        finishedRoots = true;
+                        bytesConsumed = (int)reader.BytesConsumed;
+                        state = reader.CurrentState;
+                        return false;
+                    }
+                    activeProp = ActiveNodeProperty.None;
+                    break;
+
+                case JsonTokenType.PropertyName:
+                    if (reader.ValueTextEquals("name"u8))
+                        activeProp = ActiveNodeProperty.Name;
+                    else if (reader.ValueTextEquals("nodeKind"u8))
+                        activeProp = ActiveNodeProperty.NodeKind;
+                    else if (reader.ValueTextEquals("children"u8))
+                        activeProp = ActiveNodeProperty.Children;
+                    else if (reader.ValueTextEquals("nativeIdentity"u8))
+                        activeProp = ActiveNodeProperty.NativeIdentity;
+                    else if (reader.ValueTextEquals("recycleKey"u8) ||
+                             reader.ValueTextEquals("itemId"u8) ||
+                             reader.ValueTextEquals("accountName"u8) ||
+                             reader.ValueTextEquals("sid"u8) ||
+                             reader.ValueTextEquals("outputPath"u8) ||
+                             reader.ValueTextEquals("resultMessage"u8))
+                        activeProp = ActiveNodeProperty.SearchableString;
+                    else
+                        activeProp = ActiveNodeProperty.None;
+                    break;
+
+                case JsonTokenType.String:
+                    if (nodeStack.Count > 0 && activeProp != ActiveNodeProperty.None)
+                    {
+                        var frame = nodeStack[^1];
+                        if (activeProp == ActiveNodeProperty.Name)
+                        {
+                            var nameSpan = CopyReaderStringToScratch(ref reader, ref scratchBuf);
+                            int pLen = frame.ParentPathLen;
+                            bool needSep = pLen > 0 && !nameSpan.IsEmpty && pathBuf[pLen - 1] != '\\';
+                            int newLen = pLen + (needSep ? 1 : 0) + nameSpan.Length;
+                            EnsureCharCapacity(ref pathBuf, newLen, pLen);
+
+                            int writePos = pLen;
+                            if (needSep) pathBuf[writePos++] = '\\';
+                            nameSpan.CopyTo(pathBuf.AsSpan(writePos));
+                            frame.FullPathLen = newLen;
+                            frame.HasPath = newLen > 0;
+
+                            if (frame.NodeKindSeen && !frame.IsPrefix &&
+                                pathBuf.AsSpan(0, newLen).Contains(keyword, StringComparison.OrdinalIgnoreCase))
+                            {
+                                bytesConsumed = (int)reader.BytesConsumed;
+                                state = reader.CurrentState;
+                                return true;
+                            }
+                        }
+                        else if (activeProp == ActiveNodeProperty.NodeKind)
+                        {
+                            frame.NodeKindSeen = true;
+                            frame.IsPrefix = reader.ValueTextEquals("prefix"u8);
+                            if (!frame.IsPrefix &&
+                                (frame.FieldMatched ||
+                                 (frame.HasPath &&
+                                  pathBuf.AsSpan(0, frame.FullPathLen).Contains(keyword, StringComparison.OrdinalIgnoreCase))))
+                            {
+                                bytesConsumed = (int)reader.BytesConsumed;
+                                state = reader.CurrentState;
+                                return true;
+                            }
+                        }
+                        else if (activeProp == ActiveNodeProperty.SearchableString)
+                        {
+                            var valSpan = CopyReaderStringToScratch(ref reader, ref scratchBuf);
+                            if (!valSpan.IsEmpty && valSpan.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+                            {
+                                frame.FieldMatched = true;
+                                if (frame.NodeKindSeen && !frame.IsPrefix)
+                                {
+                                    bytesConsumed = (int)reader.BytesConsumed;
+                                    state = reader.CurrentState;
+                                    return true;
+                                }
+                            }
+                        }
+                        nodeStack[^1] = frame;
+                    }
+                    activeProp = ActiveNodeProperty.None;
+                    break;
+
+                default:
+                    activeProp = ActiveNodeProperty.None;
+                    break;
+            }
+        }
+
+        bytesConsumed = (int)reader.BytesConsumed;
+        state = reader.CurrentState;
+        return false;
     }
 
     private static string OpTypeToString(AuditOperationType op) => op switch
@@ -897,24 +1424,6 @@ public sealed class AuditLogStore : IAuditLogStore
         AuditRecordStatus.Accepted => "accepted",
         AuditRecordStatus.Rejected => "rejected",
         _ => st.ToString().ToLowerInvariant()
-    };
-
-    private static string NodeKindToString(AuditNodeKind kind) => kind switch
-    {
-        AuditNodeKind.Prefix => "prefix",
-        AuditNodeKind.File => "file",
-        AuditNodeKind.Directory => "directory",
-        AuditNodeKind.ReparsePoint => "reparse_point",
-        _ => "unknown"
-    };
-
-    private static string HealthToString(ItemHealthStatus status) => status switch
-    {
-        ItemHealthStatus.Normal => "normal",
-        ItemHealthStatus.OrphanI => "orphan_i",
-        ItemHealthStatus.OrphanR => "orphan_r",
-        ItemHealthStatus.CorruptedI => "corrupted_i",
-        _ => "normal"
     };
 
     private sealed class CountingWriteStream : Stream

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calculator,
@@ -14,7 +14,7 @@ import {
   Trash2,
   X
 } from 'lucide-react';
-import { ApiError, api } from '../api';
+import { ApiError, api, isAbortError } from '../api';
 import type { DirectoryBrowseResponse, FilePreviewResponse, RecycleItem } from '../types';
 import { copyToClipboard, formatBytes, formatDateTime, healthLabel } from '../utils/format';
 
@@ -30,7 +30,7 @@ interface DetailDrawerProps {
   onRequestElevate: () => void;
 }
 
-export function DetailDrawer({
+export const DetailDrawer = memo(function DetailDrawer({
   item,
   canElevateRestart,
   onClose,
@@ -58,7 +58,13 @@ export function DetailDrawer({
   const [previewData, setPreviewData] = useState<FilePreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
+  const measureAbortRef = useRef<AbortController | null>(null);
+  const activeItemIdRef = useRef(item.id);
+  activeItemIdRef.current = item.id;
+
   useEffect(() => {
+    measureAbortRef.current?.abort();
+    setMeasuring(false);
     setTab('meta');
     setMeasureNeedsElevation(false);
     setBrowsePath('');
@@ -68,45 +74,48 @@ export function DetailDrawer({
     setBrowseNeedsElevation(false);
     setPreviewTargetRel('');
     setPreviewData(null);
+    return () => {
+      measureAbortRef.current?.abort();
+    };
   }, [item.id]);
 
   useEffect(() => {
     if (tab !== 'browse' || item.entryType !== 'directory') return;
-    let cancelled = false;
+    const controller = new AbortController();
     setBrowseLoading(true);
     setBrowseError(null);
     setBrowseNeedsElevation(false);
     api
-      .browseDirectory(item.id, browsePath, browsePage, 100)
+      .browseDirectory(item.id, browsePath, browsePage, 100, controller.signal)
       .then((res) => {
-        if (!cancelled) setBrowseData(res);
+        if (!controller.signal.aborted) setBrowseData(res);
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted && !isAbortError(err)) {
           setBrowseError(err instanceof Error ? err.message : '读取目录失败');
           setBrowseNeedsElevation(err instanceof ApiError && Boolean(err.requiresElevation));
         }
       })
       .finally(() => {
-        if (!cancelled) setBrowseLoading(false);
+        if (!controller.signal.aborted) setBrowseLoading(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [tab, item.id, item.entryType, browsePath, browsePage]);
 
   useEffect(() => {
     if (tab !== 'preview') return;
     if (item.entryType === 'directory' && !previewTargetRel) return;
-    let cancelled = false;
+    const controller = new AbortController();
     setPreviewLoading(true);
     api
-      .previewFile(item.id, previewTargetRel)
+      .previewFile(item.id, previewTargetRel, controller.signal)
       .then((res) => {
-        if (!cancelled) setPreviewData(res);
+        if (!controller.signal.aborted) setPreviewData(res);
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted && !isAbortError(err)) {
           setPreviewData({
             itemId: item.id,
             relativePath: previewTargetRel,
@@ -120,10 +129,10 @@ export function DetailDrawer({
         }
       })
       .finally(() => {
-        if (!cancelled) setPreviewLoading(false);
+        if (!controller.signal.aborted) setPreviewLoading(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [tab, item.id, item.entryType, item.originalName, previewTargetRel]);
 
@@ -134,22 +143,31 @@ export function DetailDrawer({
   };
 
   const handleMeasure = async () => {
+    const targetItemId = item.id;
+    measureAbortRef.current?.abort();
+    const controller = new AbortController();
+    measureAbortRef.current = controller;
+
     setMeasuring(true);
     setMeasureNeedsElevation(false);
     try {
-      const res = await api.measureDiskUsage(item.id);
-      onItemMeasured(item.id, res.actualDiskSizeBytes, res.childItemCount);
+      const res = await api.measureDiskUsage(targetItemId, controller.signal);
+      if (controller.signal.aborted || activeItemIdRef.current !== targetItemId) return;
+      onItemMeasured(targetItemId, res.actualDiskSizeBytes, res.childItemCount);
       onNotify(
         `实际占用 ${formatBytes(res.actualDiskSizeBytes)}，共 ${res.childItemCount} 个子项` +
           (res.reparsePointSkippedCount > 0 ? `（跳过 ${res.reparsePointSkippedCount} 个重解析点）` : '')
       );
     } catch (err) {
+      if (isAbortError(err) || activeItemIdRef.current !== targetItemId) return;
       if (err instanceof ApiError && err.requiresElevation) {
         setMeasureNeedsElevation(true);
       }
       onNotify(err instanceof Error ? err.message : '测量失败');
     } finally {
-      setMeasuring(false);
+      if (measureAbortRef.current === controller) {
+        setMeasuring(false);
+      }
     }
   };
 
@@ -595,4 +613,4 @@ export function DetailDrawer({
       </div>
     </aside>
   );
-}
+});

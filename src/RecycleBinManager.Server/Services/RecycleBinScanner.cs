@@ -1,5 +1,7 @@
-using System.Collections.Concurrent;
+using System.Buffers;
 using System.Diagnostics;
+using System.IO.Enumeration;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using RecycleBinManager.Server.Models;
@@ -8,9 +10,43 @@ namespace RecycleBinManager.Server.Services;
 
 public sealed class RecycleBinScanner
 {
+    private static readonly EnumerationOptions BinEnumerationOptions = new()
+    {
+        AttributesToSkip = 0,
+        IgnoreInaccessible = false,
+        RecurseSubdirectories = false
+    };
+
+    private sealed class VolumeSidPairComparer : IEqualityComparer<(string VolumeRoot, string Sid)>
+    {
+        public static readonly VolumeSidPairComparer Instance = new();
+
+        public bool Equals((string VolumeRoot, string Sid) x, (string VolumeRoot, string Sid) y) =>
+            StringComparer.OrdinalIgnoreCase.Equals(x.VolumeRoot, y.VolumeRoot) &&
+            StringComparer.OrdinalIgnoreCase.Equals(x.Sid, y.Sid);
+
+        public int GetHashCode((string VolumeRoot, string Sid) obj) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.VolumeRoot),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Sid));
+    }
+
+    private struct RawPairEntry
+    {
+        public string? IFilePath;
+        public string? IFileLongPath;
+        public string? RFilePath;
+        public FileAttributes RAttributes;
+        public long RLength;
+        public DateTimeOffset RLastWriteUtc;
+        public bool HasI;
+        public bool HasR;
+    }
+
     private readonly IVolumeEnumerator _volumeEnumerator;
     private readonly ISidResolver _sidResolver;
     private readonly object _lock = new();
+    private readonly object _scanGate = new();
     private ScanSnapshot? _snapshot;
 
     public RecycleBinScanner(IVolumeEnumerator volumeEnumerator, ISidResolver sidResolver)
@@ -21,13 +57,18 @@ public sealed class RecycleBinScanner
 
     public ScanSnapshot GetOrScanSnapshot()
     {
-        lock (_lock)
-        {
-            if (_snapshot is not null)
-                return _snapshot;
-        }
+        var existing = Volatile.Read(ref _snapshot);
+        if (existing is not null)
+            return existing;
 
-        return RefreshAll();
+        lock (_scanGate)
+        {
+            existing = Volatile.Read(ref _snapshot);
+            if (existing is not null)
+                return existing;
+
+            return RefreshAll();
+        }
     }
 
     public ScanSnapshot RefreshAll()
@@ -36,25 +77,53 @@ public sealed class RecycleBinScanner
         var descriptors = _volumeEnumerator.EnumerateVolumes();
         var now = DateTimeOffset.UtcNow;
 
-        var volumeResults = new ConcurrentBag<(VolumeInfo Volume, List<UserBinInfo> UserBins, List<RecycleItem> Items)>();
+        var volumeResults = new (VolumeInfo Volume, List<UserBinInfo> UserBins, List<RecycleItem> Items)[descriptors.Count];
 
-        Parallel.ForEach(descriptors, desc =>
+        if (descriptors.Count == 1)
         {
-            var res = ScanSingleVolume(desc, now);
-            volumeResults.Add(res);
+            volumeResults[0] = ScanSingleVolume(descriptors[0], now);
+        }
+        else if (descriptors.Count > 1)
+        {
+            Parallel.For(0, descriptors.Count, i =>
+            {
+                volumeResults[i] = ScanSingleVolume(descriptors[i], now);
+            });
+        }
+
+        Array.Sort(volumeResults, static (a, b) =>
+            StringComparer.OrdinalIgnoreCase.Compare(a.Volume.RootPath, b.Volume.RootPath));
+
+        int totalUserBins = 0;
+        int totalItems = 0;
+        for (int i = 0; i < volumeResults.Length; i++)
+        {
+            totalUserBins += volumeResults[i].UserBins.Count;
+            totalItems += volumeResults[i].Items.Count;
+        }
+
+        var volumes = new List<VolumeInfo>(volumeResults.Length);
+        var userBins = new List<UserBinInfo>(totalUserBins);
+        var items = new List<RecycleItem>(totalItems);
+        var byId = new Dictionary<string, RecycleItem>(totalItems, StringComparer.Ordinal);
+
+        for (int i = 0; i < volumeResults.Length; i++)
+        {
+            var res = volumeResults[i];
+            volumes.Add(res.Volume);
+            userBins.AddRange(res.UserBins);
+            items.AddRange(res.Items);
+            foreach (var item in res.Items)
+            {
+                byId[item.Id] = item;
+            }
+        }
+
+        userBins.Sort(static (a, b) =>
+        {
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.VolumeRoot, b.VolumeRoot);
+            return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Sid, b.Sid);
         });
-
-        var orderedVolumes = volumeResults
-            .OrderBy(r => r.Volume.RootPath, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        var volumes = orderedVolumes.Select(r => r.Volume).ToList();
-        var userBins = orderedVolumes.SelectMany(r => r.UserBins)
-            .OrderBy(u => u.VolumeRoot, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(u => u.Sid, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        var items = orderedVolumes.SelectMany(r => r.Items).ToList();
-        var byId = items.ToDictionary(i => i.Id, StringComparer.Ordinal);
 
         sw.Stop();
         var snapshot = new ScanSnapshot
@@ -71,7 +140,7 @@ public sealed class RecycleBinScanner
 
         lock (_lock)
         {
-            _snapshot = snapshot;
+            Volatile.Write(ref _snapshot, snapshot);
         }
 
         return snapshot;
@@ -82,8 +151,15 @@ public sealed class RecycleBinScanner
         var normalizedTarget = PathSafety.NormalizeRootPath(volumeRoot);
         var current = GetOrScanSnapshot();
         var descriptors = _volumeEnumerator.EnumerateVolumes();
-        var targetDesc = descriptors.FirstOrDefault(d =>
-            string.Equals(PathSafety.NormalizeRootPath(d.RootPath), normalizedTarget, StringComparison.OrdinalIgnoreCase));
+        VolumeDescriptor? targetDesc = null;
+        for (int i = 0; i < descriptors.Count; i++)
+        {
+            if (string.Equals(PathSafety.NormalizeRootPath(descriptors[i].RootPath), normalizedTarget, StringComparison.OrdinalIgnoreCase))
+            {
+                targetDesc = descriptors[i];
+                break;
+            }
+        }
 
         if (targetDesc is null)
         {
@@ -98,27 +174,47 @@ public sealed class RecycleBinScanner
         lock (_lock)
         {
             var baseSnapshot = _snapshot ?? current;
-            var volumes = baseSnapshot.Volumes
-                .Where(v => !string.Equals(v.RootPath, normalizedTarget, StringComparison.OrdinalIgnoreCase))
-                .Append(rescanned.Volume)
-                .OrderBy(v => v.RootPath, StringComparer.OrdinalIgnoreCase)
-                .ToList();
 
-            var userBins = baseSnapshot.UserBins
-                .Where(u => !string.Equals(u.VolumeRoot, normalizedTarget, StringComparison.OrdinalIgnoreCase))
-                .Concat(rescanned.UserBins)
-                .OrderBy(u => u.VolumeRoot, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(u => u.Sid, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var volumes = new List<VolumeInfo>(baseSnapshot.Volumes.Count + 1);
+            foreach (var v in baseSnapshot.Volumes)
+            {
+                if (!string.Equals(v.RootPath, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                    volumes.Add(v);
+            }
+            volumes.Add(rescanned.Volume);
+            volumes.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.RootPath, b.RootPath));
 
-            var items = baseSnapshot.Items
-                .Where(i => !string.Equals(i.VolumeRoot, normalizedTarget, StringComparison.OrdinalIgnoreCase))
-                .Concat(rescanned.Items)
-                .ToList();
+            var userBins = new List<UserBinInfo>(baseSnapshot.UserBins.Count + rescanned.UserBins.Count);
+            foreach (var u in baseSnapshot.UserBins)
+            {
+                if (!string.Equals(u.VolumeRoot, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                    userBins.Add(u);
+            }
+            userBins.AddRange(rescanned.UserBins);
+            userBins.Sort(static (a, b) =>
+            {
+                int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.VolumeRoot, b.VolumeRoot);
+                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Sid, b.Sid);
+            });
 
-            var byId = items.ToDictionary(i => i.Id, StringComparer.Ordinal);
+            int estimatedItems = baseSnapshot.Items.Count + rescanned.Items.Count;
+            var items = new List<RecycleItem>(estimatedItems);
+            var byId = new Dictionary<string, RecycleItem>(estimatedItems, StringComparer.Ordinal);
+            foreach (var item in baseSnapshot.Items)
+            {
+                if (!string.Equals(item.VolumeRoot, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    items.Add(item);
+                    byId[item.Id] = item;
+                }
+            }
+            foreach (var item in rescanned.Items)
+            {
+                items.Add(item);
+                byId[item.Id] = item;
+            }
 
-            _snapshot = baseSnapshot with
+            var updated = baseSnapshot with
             {
                 ScannedAtUtc = now,
                 ScanDurationMs = sw.ElapsedMilliseconds,
@@ -127,50 +223,105 @@ public sealed class RecycleBinScanner
                 Items = items,
                 ItemsById = byId
             };
-
-            return _snapshot;
+            Volatile.Write(ref _snapshot, updated);
+            return updated;
         }
     }
 
     public void RemoveItemsFromCache(IEnumerable<string> removedIds)
     {
-        var removeSet = removedIds.ToHashSet(StringComparer.Ordinal);
+        if (removedIds is ICollection<string> col && col.Count == 0)
+            return;
+
+        var removeSet = removedIds as HashSet<string>;
+        if (removeSet is null || !Equals(removeSet.Comparer, StringComparer.Ordinal))
+        {
+            removeSet = new HashSet<string>(removedIds, StringComparer.Ordinal);
+        }
         if (removeSet.Count == 0) return;
 
         lock (_lock)
         {
             if (_snapshot is null) return;
 
-            var remainingItems = _snapshot.Items.Where(i => !removeSet.Contains(i.Id)).ToList();
-            var byId = remainingItems.ToDictionary(i => i.Id, StringComparer.Ordinal);
+            var existingById = _snapshot.ItemsById;
+            var volDeltas = new Dictionary<string, (int Count, long Size)>(StringComparer.OrdinalIgnoreCase);
+            var userDeltas = new Dictionary<(string VolumeRoot, string Sid), (int Count, long Size)>(VolumeSidPairComparer.Instance);
+            int actualRemovedCount = 0;
 
-            var volumeStats = remainingItems
-                .GroupBy(i => i.VolumeRoot, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => (Count: g.Count(), Size: g.Sum(x => x.SizeBytes)), StringComparer.OrdinalIgnoreCase);
-
-            var userStats = remainingItems
-                .GroupBy(i => (i.VolumeRoot.ToUpperInvariant(), i.Sid.ToUpperInvariant()))
-                .ToDictionary(g => g.Key, g => (Count: g.Count(), Size: g.Sum(x => x.SizeBytes)));
-
-            var updatedVolumes = _snapshot.Volumes.Select(v =>
+            foreach (var id in removeSet)
             {
-                var st = volumeStats.GetValueOrDefault(v.RootPath);
-                return v with { ItemCount = st.Count, TotalRecycleSizeBytes = st.Size };
-            }).ToList();
+                if (!existingById.TryGetValue(id, out var removed))
+                    continue;
 
-            var updatedUserBins = _snapshot.UserBins.Select(u =>
+                actualRemovedCount++;
+
+                ref var volDelta = ref CollectionsMarshal.GetValueRefOrAddDefault(volDeltas, removed.VolumeRoot, out _);
+                volDelta.Count++;
+                volDelta.Size += removed.SizeBytes;
+
+                ref var userDelta = ref CollectionsMarshal.GetValueRefOrAddDefault(userDeltas, (removed.VolumeRoot, removed.Sid), out _);
+                userDelta.Count++;
+                userDelta.Size += removed.SizeBytes;
+            }
+
+            if (actualRemovedCount == 0) return;
+
+            int remainingCount = Math.Max(0, _snapshot.Items.Count - actualRemovedCount);
+            var remainingItems = new List<RecycleItem>(remainingCount);
+            var byId = new Dictionary<string, RecycleItem>(remainingCount, StringComparer.Ordinal);
+
+            foreach (var item in _snapshot.Items)
             {
-                var st = userStats.GetValueOrDefault((u.VolumeRoot.ToUpperInvariant(), u.Sid.ToUpperInvariant()));
-                return u with { ItemCount = st.Count, TotalSizeBytes = st.Size };
-            }).ToList();
+                if (!removeSet.Contains(item.Id))
+                {
+                    remainingItems.Add(item);
+                    byId[item.Id] = item;
+                }
+            }
 
-            _snapshot = _snapshot with
+            var updatedVolumes = new List<VolumeInfo>(_snapshot.Volumes.Count);
+            foreach (var v in _snapshot.Volumes)
+            {
+                if (volDeltas.TryGetValue(v.RootPath, out var delta))
+                {
+                    updatedVolumes.Add(v with
+                    {
+                        ItemCount = Math.Max(0, v.ItemCount - delta.Count),
+                        TotalRecycleSizeBytes = Math.Max(0L, v.TotalRecycleSizeBytes - delta.Size)
+                    });
+                }
+                else
+                {
+                    updatedVolumes.Add(v);
+                }
+            }
+
+            var updatedUserBins = new List<UserBinInfo>(_snapshot.UserBins.Count);
+            foreach (var u in _snapshot.UserBins)
+            {
+                if (userDeltas.TryGetValue((u.VolumeRoot, u.Sid), out var delta))
+                {
+                    updatedUserBins.Add(u with
+                    {
+                        ItemCount = Math.Max(0, u.ItemCount - delta.Count),
+                        TotalSizeBytes = Math.Max(0L, u.TotalSizeBytes - delta.Size)
+                    });
+                }
+                else
+                {
+                    updatedUserBins.Add(u);
+                }
+            }
+
+            var updated = _snapshot with
             {
                 Volumes = updatedVolumes,
                 UserBins = updatedUserBins,
                 Items = remainingItems,
                 ItemsById = byId
             };
+            Volatile.Write(ref _snapshot, updated);
         }
     }
 
@@ -258,6 +409,7 @@ public sealed class RecycleBinScanner
             }, userBins, items);
         }
 
+        long volumeTotalBytes = 0;
         foreach (var rawSidDir in sidDirs)
         {
             var cleanSidDir = PathSafety.StripLongPathPrefix(rawSidDir);
@@ -270,6 +422,7 @@ public sealed class RecycleBinScanner
                 rootPath, desc.FileSystem, sid, accountName, isResolved, cleanSidDir);
 
             userBins.Add(userBin);
+            volumeTotalBytes += userBin.TotalSizeBytes;
             items.AddRange(binItems);
         }
 
@@ -286,7 +439,7 @@ public sealed class RecycleBinScanner
             RecycleBinAccessible = true,
             RecycleBinPath = recycleBinPath,
             ItemCount = items.Count,
-            TotalRecycleSizeBytes = items.Sum(i => i.SizeBytes),
+            TotalRecycleSizeBytes = volumeTotalBytes,
             UserBinCount = userBins.Count,
             LastScannedAtUtc = scannedAtUtc
         };
@@ -302,13 +455,57 @@ public sealed class RecycleBinScanner
         bool isResolved,
         string sidDirPath)
     {
-        var items = new List<RecycleItem>();
         var longSidDir = PathSafety.ToLongPath(sidDirPath);
+        string sidDirWithSep = sidDirPath.EndsWith(Path.DirectorySeparatorChar)
+            ? sidDirPath
+            : sidDirPath + Path.DirectorySeparatorChar;
+        string longSidDirWithSep = longSidDir.EndsWith(Path.DirectorySeparatorChar)
+            ? longSidDir
+            : longSidDir + Path.DirectorySeparatorChar;
 
-        string[] entries;
+        var pairs = new Dictionary<string, RawPairEntry>(StringComparer.OrdinalIgnoreCase);
+        var pairsLookup = pairs.GetAlternateLookup<ReadOnlySpan<char>>();
+
         try
         {
-            entries = Directory.GetFileSystemEntries(longSidDir);
+            var enumerable = new FileSystemEnumerable<bool>(
+                longSidDir,
+                (ref FileSystemEntry entry) =>
+                {
+                    var fileName = entry.FileName;
+                    char second = fileName[1];
+                    bool isI = second is 'I' or 'i';
+                    var keySpan = fileName[2..];
+
+                    ref var pair = ref CollectionsMarshal.GetValueRefOrAddDefault(pairsLookup, keySpan, out _);
+                    if (isI)
+                    {
+                        pair.HasI = true;
+                        pair.IFilePath = string.Concat(sidDirWithSep.AsSpan(), fileName);
+                        pair.IFileLongPath = string.Concat(longSidDirWithSep.AsSpan(), fileName);
+                    }
+                    else
+                    {
+                        pair.HasR = true;
+                        pair.RFilePath = string.Concat(sidDirWithSep.AsSpan(), fileName);
+                        pair.RAttributes = entry.Attributes;
+                        pair.RLength = entry.Length;
+                        pair.RLastWriteUtc = entry.LastWriteTimeUtc;
+                    }
+                    return false;
+                },
+                BinEnumerationOptions)
+            {
+                ShouldIncludePredicate = static (ref FileSystemEntry entry) =>
+                {
+                    var fileName = entry.FileName;
+                    return fileName.Length > 2 && fileName[0] == '$' && fileName[1] is 'I' or 'i' or 'R' or 'r';
+                }
+            };
+
+            foreach (var _ in enumerable)
+            {
+            }
         }
         catch (UnauthorizedAccessException)
         {
@@ -321,7 +518,7 @@ public sealed class RecycleBinScanner
                 IsAccessible = false,
                 AccessError = "权限不足（需要管理员权限或该用户访问权限）。",
                 BinPath = sidDirPath
-            }, items);
+            }, []);
         }
         catch (Exception ex)
         {
@@ -334,41 +531,21 @@ public sealed class RecycleBinScanner
                 IsAccessible = false,
                 AccessError = $"读取目录失败: {ex.Message}",
                 BinPath = sidDirPath
-            }, items);
+            }, []);
         }
 
-        var iFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var rEntries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var items = new List<RecycleItem>(pairs.Count);
+        var upperIdPrefix = $"{volumeRoot.ToUpperInvariant()}|{sid.ToUpperInvariant()}|";
+        long userTotalBytes = 0;
 
-        foreach (var rawEntry in entries)
+        foreach (var (key, pair) in pairs)
         {
-            var cleanEntry = PathSafety.StripLongPathPrefix(rawEntry);
-            var fileName = Path.GetFileName(cleanEntry);
-            if (fileName.Length <= 2 || fileName[0] != '$')
-                continue;
+            bool hasI = pair.HasI;
+            bool hasR = pair.HasR;
+            string? iPath = pair.IFilePath;
+            string? rPath = pair.RFilePath;
 
-            var prefixChar = char.ToUpperInvariant(fileName[1]);
-            var key = fileName[2..];
-
-            if (prefixChar == 'I')
-            {
-                iFiles[key] = cleanEntry;
-            }
-            else if (prefixChar == 'R')
-            {
-                rEntries[key] = cleanEntry;
-            }
-        }
-
-        var allKeys = new HashSet<string>(iFiles.Keys, StringComparer.OrdinalIgnoreCase);
-        allKeys.UnionWith(rEntries.Keys);
-
-        foreach (var key in allKeys)
-        {
-            bool hasI = iFiles.TryGetValue(key, out var iPath);
-            bool hasR = rEntries.TryGetValue(key, out var rPath);
-
-            NativeIFileMetadata? meta = hasI ? IFileParser.ParseFile(iPath!) : null;
+            NativeIFileMetadata? meta = hasI ? IFileParser.ParseLongPathFile(pair.IFileLongPath!) : null;
 
             EntryType entryType = EntryType.Unknown;
             bool isReparse = false;
@@ -377,30 +554,17 @@ public sealed class RecycleBinScanner
 
             if (hasR && rPath is not null)
             {
-                var rLong = PathSafety.ToLongPath(rPath);
-                if (PathSafety.TryGetAttributes(rLong, out var attr))
+                var attr = pair.RAttributes;
+                isReparse = attr.HasFlag(FileAttributes.ReparsePoint);
+                rLastWriteUtc = pair.RLastWriteUtc;
+                if (attr.HasFlag(FileAttributes.Directory))
                 {
-                    isReparse = attr.HasFlag(FileAttributes.ReparsePoint);
-                    if (attr.HasFlag(FileAttributes.Directory))
-                    {
-                        entryType = EntryType.Directory;
-                        try
-                        {
-                            rLastWriteUtc = new DateTimeOffset(Directory.GetLastWriteTimeUtc(rLong), TimeSpan.Zero);
-                        }
-                        catch { }
-                    }
-                    else
-                    {
-                        entryType = EntryType.File;
-                        try
-                        {
-                            var fi = new FileInfo(rLong);
-                            rFileDiskSize = fi.Length;
-                            rLastWriteUtc = new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero);
-                        }
-                        catch { }
-                    }
+                    entryType = EntryType.Directory;
+                }
+                else
+                {
+                    entryType = EntryType.File;
+                    rFileDiskSize = pair.RLength;
                 }
             }
 
@@ -445,7 +609,7 @@ public sealed class RecycleBinScanner
             // Infer entry type for orphan_i when $R is missing
             if (entryType == EntryType.Unknown && !string.IsNullOrEmpty(originalName))
             {
-                entryType = string.IsNullOrEmpty(Path.GetExtension(originalName))
+                entryType = Path.GetExtension(originalName.AsSpan()).IsEmpty
                     ? EntryType.Unknown
                     : EntryType.File;
             }
@@ -454,7 +618,11 @@ public sealed class RecycleBinScanner
             if (entryType != EntryType.Directory)
             {
                 var extSource = !string.IsNullOrEmpty(originalName) ? originalName : key;
-                extension = Path.GetExtension(extSource).ToLowerInvariant();
+                var extSpan = Path.GetExtension(extSource.AsSpan());
+                if (!extSpan.IsEmpty)
+                {
+                    extension = ToLowerExtension(extSpan);
+                }
             }
 
             long sizeBytes;
@@ -473,8 +641,8 @@ public sealed class RecycleBinScanner
             }
 
             DateTimeOffset? deletedAtUtc = meta is { IsValid: true } ? meta.DeletedAtUtc : rLastWriteUtc;
-
-            var id = ComputeItemId(volumeRoot, sid, key);
+            var id = ComputeItemIdWithUpperPrefix(upperIdPrefix, key);
+            userTotalBytes += sizeBytes;
 
             items.Add(new RecycleItem
             {
@@ -514,7 +682,7 @@ public sealed class RecycleBinScanner
             IsAccessible = true,
             BinPath = sidDirPath,
             ItemCount = items.Count,
-            TotalSizeBytes = items.Sum(i => i.SizeBytes)
+            TotalSizeBytes = userTotalBytes
         };
 
         return (userBin, items);
@@ -522,8 +690,76 @@ public sealed class RecycleBinScanner
 
     public static string ComputeItemId(string volumeRoot, string sid, string recycleKey)
     {
-        var canonical = $"{volumeRoot.ToUpperInvariant()}|{sid.ToUpperInvariant()}|{recycleKey.ToUpperInvariant()}";
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
-        return Convert.ToHexString(hash[..12]).ToLowerInvariant();
+        return ComputeItemIdCore(volumeRoot.AsSpan(), sid.AsSpan(), recycleKey.AsSpan(), prefixAlreadyUpper: false);
+    }
+
+    private static string ComputeItemIdWithUpperPrefix(string upperPrefixWithPipe, string recycleKey)
+    {
+        return ComputeItemIdCore(upperPrefixWithPipe.AsSpan(), ReadOnlySpan<char>.Empty, recycleKey.AsSpan(), prefixAlreadyUpper: true);
+    }
+
+    private static string ComputeItemIdCore(
+        ReadOnlySpan<char> part1,
+        ReadOnlySpan<char> part2,
+        ReadOnlySpan<char> part3,
+        bool prefixAlreadyUpper)
+    {
+        int totalChars = prefixAlreadyUpper
+            ? part1.Length + part3.Length
+            : part1.Length + 1 + part2.Length + 1 + part3.Length;
+
+        char[]? rentedChars = null;
+        Span<char> charBuf = totalChars <= 256
+            ? stackalloc char[totalChars]
+            : (rentedChars = ArrayPool<char>.Shared.Rent(totalChars)).AsSpan(0, totalChars);
+
+        byte[]? rentedBytes = null;
+        try
+        {
+            int pos = 0;
+            if (prefixAlreadyUpper)
+            {
+                part1.CopyTo(charBuf);
+                pos = part1.Length;
+            }
+            else
+            {
+                part1.ToUpperInvariant(charBuf[..part1.Length]);
+                pos = part1.Length;
+                charBuf[pos++] = '|';
+                part2.ToUpperInvariant(charBuf.Slice(pos, part2.Length));
+                pos += part2.Length;
+                charBuf[pos++] = '|';
+            }
+
+            part3.ToUpperInvariant(charBuf.Slice(pos, part3.Length));
+
+            int maxBytes = Encoding.UTF8.GetMaxByteCount(totalChars);
+            Span<byte> utf8Buf = maxBytes <= 512
+                ? stackalloc byte[maxBytes]
+                : (rentedBytes = ArrayPool<byte>.Shared.Rent(maxBytes)).AsSpan(0, maxBytes);
+
+            int written = Encoding.UTF8.GetBytes(charBuf, utf8Buf);
+            Span<byte> hash = stackalloc byte[32];
+            SHA256.HashData(utf8Buf[..written], hash);
+            return Convert.ToHexStringLower(hash[..12]);
+        }
+        finally
+        {
+            if (rentedBytes is not null) ArrayPool<byte>.Shared.Return(rentedBytes);
+            if (rentedChars is not null) ArrayPool<char>.Shared.Return(rentedChars);
+        }
+    }
+
+    private static string ToLowerExtension(ReadOnlySpan<char> extSpan)
+    {
+        if (extSpan.Length <= 32)
+        {
+            Span<char> lower = stackalloc char[extSpan.Length];
+            extSpan.ToLowerInvariant(lower);
+            return new string(lower);
+        }
+
+        return new string(extSpan).ToLowerInvariant();
     }
 }

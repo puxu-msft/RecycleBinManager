@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -25,7 +25,7 @@ import {
   Trash2,
   X
 } from 'lucide-react';
-import { api } from '../api';
+import { api, isAbortError } from '../api';
 import type {
   AuditNodeKind,
   AuditOperationType,
@@ -47,6 +47,18 @@ interface SelectedTreeNodeInfo {
   fullPath: string;
   node: AuditTreeNode;
 }
+
+interface FlattenedTreeRow {
+  nodeKey: string;
+  fullPath: string;
+  depth: number;
+  hasChildren: boolean;
+  isExpanded: boolean;
+  node: AuditTreeNode;
+}
+
+const TREE_ROW_HEIGHT = 28;
+const TREE_OVERSCAN = 12;
 
 const OP_TYPE_META: Record<AuditOperationType, { label: string; className: string }> = {
   delete: { label: '永久删除', className: 'badge-op-delete' },
@@ -82,34 +94,37 @@ function joinPathSegment(parentPath: string, childName: string): string {
   return `${parentPath}\\${childName}`;
 }
 
-function collectExpandableKeys(
-  nodes: AuditTreeNode[],
-  maxDepth: number,
-  prefix = 'r',
-  depth = 0,
-  out = new Set<string>()
-): Set<string> {
-  nodes.forEach((node, idx) => {
-    const key = `${prefix}-${idx}`;
-    if (node.children && node.children.length > 0) {
+function collectExpandableKeys(nodes: AuditTreeNode[], maxDepth: number): Set<string> {
+  const out = new Set<string>();
+  const stack: Array<{ node: AuditTreeNode; key: string; depth: number }> = [];
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    stack.push({ node: nodes[i], key: `r-${i}`, depth: 0 });
+  }
+
+  while (stack.length > 0) {
+    const { node, key, depth } = stack.pop()!;
+    const children = node.children;
+    if (children && children.length > 0) {
       if (depth < maxDepth) {
         out.add(key);
+        for (let i = children.length - 1; i >= 0; i--) {
+          stack.push({ node: children[i], key: `${key}-${i}`, depth: depth + 1 });
+        }
       }
-      collectExpandableKeys(node.children, maxDepth, key, depth + 1, out);
     }
-  });
+  }
   return out;
 }
 
-function findFirstTargetOrNode(
-  nodes: AuditTreeNode[],
-  parentPath = '',
-  prefix = 'r'
-): SelectedTreeNodeInfo | null {
+function findFirstTargetOrNode(nodes: AuditTreeNode[]): SelectedTreeNodeInfo | null {
   let fallback: SelectedTreeNodeInfo | null = null;
-  for (let idx = 0; idx < nodes.length; idx++) {
-    const node = nodes[idx];
-    const key = `${prefix}-${idx}`;
+  const stack: Array<{ node: AuditTreeNode; parentPath: string; key: string }> = [];
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    stack.push({ node: nodes[i], parentPath: '', key: `r-${i}` });
+  }
+
+  while (stack.length > 0) {
+    const { node, parentPath, key } = stack.pop()!;
     const fullPath = joinPathSegment(parentPath, node.name);
     if (node.isOperationTarget) {
       return { nodeKey: key, fullPath, node };
@@ -117,12 +132,46 @@ function findFirstTargetOrNode(
     if (!fallback && node.nodeKind !== 'prefix') {
       fallback = { nodeKey: key, fullPath, node };
     }
-    if (node.children && node.children.length > 0) {
-      const childHit = findFirstTargetOrNode(node.children, fullPath, key);
-      if (childHit) return childHit;
+    const children = node.children;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push({ node: children[i], parentPath: fullPath, key: `${key}-${i}` });
+      }
     }
   }
   return fallback;
+}
+
+function flattenVisibleTree(roots: AuditTreeNode[], expandedKeys: Set<string>): FlattenedTreeRow[] {
+  const rows: FlattenedTreeRow[] = [];
+  const stack: Array<{ node: AuditTreeNode; parentPath: string; key: string; depth: number }> = [];
+  for (let i = roots.length - 1; i >= 0; i--) {
+    stack.push({ node: roots[i], parentPath: '', key: `r-${i}`, depth: 0 });
+  }
+
+  while (stack.length > 0) {
+    const { node, parentPath, key, depth } = stack.pop()!;
+    const fullPath = joinPathSegment(parentPath, node.name);
+    const children = node.children;
+    const hasChildren = Boolean(children && children.length > 0);
+    const isExpanded = hasChildren && expandedKeys.has(key);
+
+    rows.push({
+      nodeKey: key,
+      fullPath,
+      depth,
+      hasChildren,
+      isExpanded,
+      node
+    });
+
+    if (isExpanded && children) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push({ node: children[i], parentPath: fullPath, key: `${key}-${i}`, depth: depth + 1 });
+      }
+    }
+  }
+  return rows;
 }
 
 function renderOpIcon(op: AuditOperationType) {
@@ -168,6 +217,140 @@ function nodeKindLabel(kind: AuditNodeKind): string {
   }
 }
 
+const AuditTreeRow = memo(function AuditTreeRow({
+  row,
+  isSelected,
+  onToggleExpand,
+  onSelectRow
+}: {
+  row: FlattenedTreeRow;
+  isSelected: boolean;
+  onToggleExpand: (key: string) => void;
+  onSelectRow: (row: FlattenedTreeRow) => void;
+}) {
+  const { node, nodeKey, fullPath, depth, hasChildren, isExpanded } = row;
+
+  return (
+    <div
+      className={`audit-tree-row ${isSelected ? 'selected' : ''} ${node.nodeKind === 'prefix' ? 'is-prefix' : ''}`}
+      style={{ paddingLeft: 8 + depth * 18 }}
+      onClick={() => onSelectRow(row)}
+    >
+      <span
+        className="audit-tree-caret"
+        onClick={(e) => {
+          if (!hasChildren) return;
+          e.stopPropagation();
+          onToggleExpand(nodeKey);
+        }}
+      >
+        {hasChildren ? (isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />) : null}
+      </span>
+      <span className="audit-tree-icon">{renderNodeIcon(node.nodeKind)}</span>
+      <span className="audit-tree-name mono" title={fullPath}>
+        {node.name}
+      </span>
+
+      {node.nodeKind === 'prefix' && <span className="fs-tag">前缀</span>}
+      {node.isOperationTarget && <span className="audit-target-pill">目标</span>}
+      {node.isReparsePoint && <span className="badge badge-orphan_r">重解析点</span>}
+
+      {node.resultStatus && (
+        <span
+          className={`badge ${
+            node.resultStatus === 'succeeded'
+              ? 'badge-normal'
+              : node.resultStatus === 'skipped'
+                ? 'badge-orphan_i'
+                : 'badge-corrupted_i'
+          }`}
+        >
+          {node.resultStatus === 'succeeded'
+            ? '成功'
+            : node.resultStatus === 'skipped'
+              ? '跳过'
+              : '失败'}
+        </span>
+      )}
+
+      <span className="audit-tree-meta mono">
+        {node.nodeKind === 'directory' &&
+          node.descendantFileCount !== null &&
+          node.descendantFileCount !== undefined && (
+            <span style={{ marginRight: 8, color: 'var(--text-muted)' }}>
+              {node.descendantFileCount} 文件
+              {(node.descendantDirectoryCount ?? 0) > 0 ? ` / ${node.descendantDirectoryCount} 目录` : ''}
+              {(node.descendantReparsePointCount ?? 0) > 0
+                ? ` / ${node.descendantReparsePointCount} 链接`
+                : ''}
+            </span>
+          )}
+        {node.nodeKind !== 'reparse_point' ? formatBytes(node.sizeBytes) : '-'}
+      </span>
+    </div>
+  );
+});
+
+const AuditListCard = memo(function AuditListCard({
+  item,
+  isActive,
+  onSelect
+}: {
+  item: AuditRecordSummary;
+  isActive: boolean;
+  onSelect: (auditId: string) => void;
+}) {
+  const op = OP_TYPE_META[item.operationType] ?? { label: item.operationType, className: '' };
+  const st = STATUS_META[item.status] ?? { label: item.status, className: '' };
+  const formattedStartedAt = useMemo(() => formatDateTime(item.startedAtUtc), [item.startedAtUtc]);
+  const relativeAge = useMemo(
+    () => formatRelativeAge(item.startedAtUtc) || formattedStartedAt,
+    [item.startedAtUtc, formattedStartedAt]
+  );
+
+  return (
+    <div
+      className={`audit-list-item ${isActive ? 'active' : ''}`}
+      onClick={() => onSelect(item.auditId)}
+    >
+      <div className="audit-list-item-top">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+          <span className={`badge ${op.className}`}>
+            {renderOpIcon(item.operationType)}
+            {op.label}
+          </span>
+          <span className={`badge ${st.className}`}>{st.label}</span>
+        </div>
+        <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }} title={formattedStartedAt}>
+          {relativeAge}
+        </span>
+      </div>
+
+      <div className="audit-list-item-mid">
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          {item.isAdministrator ? <ShieldCheck size={12} color="#4ade80" /> : <ShieldAlert size={12} color="#fbbf24" />}
+          <span>{item.actorUser || '未知用户'}</span>
+        </span>
+        <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+          {item.operationType === 'elevate'
+            ? item.requestParameters?.accepted
+              ? '已接受提权'
+              : '已拒绝'
+            : `${item.succeededCount}/${item.requestedCount} 项 · ${item.totalNodeCount} 节点 · ${formatBytes(item.totalSizeBytes)}`}
+        </span>
+      </div>
+
+      <div
+        className="audit-list-item-path mono"
+        title={item.samplePaths.join('\n') || item.requestParameters?.message || item.auditId}
+      >
+        {item.samplePaths[0] || item.requestParameters?.message || item.auditId}
+        {item.samplePaths.length > 1 ? ` 等 ${item.requestedCount} 项` : ''}
+      </div>
+    </div>
+  );
+});
+
 export function AuditLogModal({ onClose, onNotify }: AuditLogModalProps) {
   // List filters
   const [opFilter, setOpFilter] = useState<AuditOperationType | 'all'>('all');
@@ -189,42 +372,76 @@ export function AuditLogModal({ onClose, onNotify }: AuditLogModalProps) {
   const [detailData, setDetailData] = useState<AuditRecordDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
-  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
+  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
   const [selectedNode, setSelectedNode] = useState<SelectedTreeNodeInfo | null>(null);
   const [exportingFmt, setExportingFmt] = useState<'json' | 'csv' | null>(null);
 
+  // Virtual tree scroll state
+  const treeScrollRef = useRef<HTMLDivElement | null>(null);
+  const rafScrollRef = useRef<number | null>(null);
+  const [treeScrollTop, setTreeScrollTop] = useState(0);
+  const [treeViewportHeight, setTreeViewportHeight] = useState(360);
+
+  const listAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      listAbortRef.current?.abort();
+      if (rafScrollRef.current !== null) {
+        window.cancelAnimationFrame(rafScrollRef.current);
+      }
+    };
+  }, []);
+
   const loadList = useCallback(async () => {
+    listAbortRef.current?.abort();
+    const controller = new AbortController();
+    listAbortRef.current = controller;
+
     setListLoading(true);
     setListError(null);
     try {
       const fromUtc = fromLocal ? new Date(fromLocal).toISOString() : null;
       const toUtc = toLocal ? new Date(toLocal).toISOString() : null;
-      const res = await api.queryAuditLogs({
-        operationTypes: opFilter === 'all' ? undefined : [opFilter],
-        statuses: statusFilter === 'all' ? undefined : [statusFilter],
-        search: searchInput.trim() || undefined,
-        fromUtc,
-        toUtc,
-        page,
-        pageSize
-      });
+      const res = await api.queryAuditLogs(
+        {
+          operationTypes: opFilter === 'all' ? undefined : [opFilter],
+          statuses: statusFilter === 'all' ? undefined : [statusFilter],
+          search: searchInput.trim() || undefined,
+          fromUtc,
+          toUtc,
+          page,
+          pageSize
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
       setListData(res);
       setSelectedAuditId((prev) => {
         if (prev && res.items.some((i) => i.auditId === prev)) return prev;
         return res.items[0]?.auditId ?? null;
       });
     } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) return;
       setListError(err instanceof Error ? err.message : '加载审计记录失败');
     } finally {
-      setListLoading(false);
+      if (listAbortRef.current === controller) {
+        setListLoading(false);
+      }
     }
   }, [opFilter, statusFilter, searchInput, fromLocal, toLocal, page]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      loadList();
+      void loadList();
     }, 150);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      listAbortRef.current?.abort();
+    };
   }, [loadList]);
 
   useEffect(() => {
@@ -234,84 +451,139 @@ export function AuditLogModal({ onClose, onNotify }: AuditLogModalProps) {
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
       setDetailLoading(true);
       setDetailError(null);
       api
-        .getAuditDetail(selectedAuditId, treeSearch)
+        .getAuditDetail(selectedAuditId, treeSearch, controller.signal)
         .then((res) => {
-          if (cancelled) return;
+          if (controller.signal.aborted) return;
           setDetailData(res);
           const autoDepth = treeSearch.trim() ? 32 : 2;
           setExpandedKeys(collectExpandableKeys(res.roots, autoDepth));
           setSelectedNode(findFirstTargetOrNode(res.roots));
+          setTreeScrollTop(0);
+          if (treeScrollRef.current) {
+            treeScrollRef.current.scrollTop = 0;
+          }
         })
         .catch((err) => {
-          if (!cancelled) {
+          if (!controller.signal.aborted && !isAbortError(err)) {
             setDetailError(err instanceof Error ? err.message : '加载审计详情失败');
           }
         })
         .finally(() => {
-          if (!cancelled) setDetailLoading(false);
+          if (!controller.signal.aborted) setDetailLoading(false);
         });
     }, treeSearch ? 180 : 0);
 
     return () => {
-      cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
   }, [selectedAuditId, treeSearch]);
 
-  const handleCopy = async (label: string, val?: string | null) => {
-    if (!val) return;
-    const ok = await copyToClipboard(val);
-    onNotify(ok ? `已复制${label}` : '复制失败');
-  };
+  const summary = detailData?.summary ?? null;
 
-  const handleExport = async (format: 'json' | 'csv') => {
-    if (!selectedAuditId) return;
-    setExportingFmt(format);
-    try {
-      await api.exportAuditRecord(selectedAuditId, format);
-      onNotify(
-        format === 'json'
-          ? '已导出树状审计记录 (JSON)'
-          : '已导出逐文件展平审计明细 (CSV)'
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : '导出失败');
-    } finally {
-      setExportingFmt(null);
-    }
-  };
+  useEffect(() => {
+    const el = treeScrollRef.current;
+    if (!el) return;
+    const measure = () => {
+      if (el.clientHeight > 0) setTreeViewportHeight(el.clientHeight);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [summary?.auditId]);
 
-  const toggleExpand = (key: string) => {
+  const handleTreeScroll = useCallback(() => {
+    if (rafScrollRef.current !== null) return;
+    rafScrollRef.current = window.requestAnimationFrame(() => {
+      rafScrollRef.current = null;
+      const el = treeScrollRef.current;
+      if (el) setTreeScrollTop(el.scrollTop);
+    });
+  }, []);
+
+  const handleCopy = useCallback(
+    async (label: string, val?: string | null) => {
+      if (!val) return;
+      const ok = await copyToClipboard(val);
+      onNotify(ok ? `已复制${label}` : '复制失败');
+    },
+    [onNotify]
+  );
+
+  const handleExport = useCallback(
+    async (format: 'json' | 'csv') => {
+      if (!selectedAuditId) return;
+      setExportingFmt(format);
+      try {
+        await api.exportAuditRecord(selectedAuditId, format);
+        onNotify(
+          format === 'json'
+            ? '已导出树状审计记录 (JSON)'
+            : '已导出逐文件展平审计明细 (CSV)'
+        );
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : '导出失败');
+      } finally {
+        if (mountedRef.current) {
+          setExportingFmt(null);
+        }
+      }
+    },
+    [selectedAuditId, onNotify]
+  );
+
+  const toggleExpand = useCallback((key: string) => {
     setExpandedKeys((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
       else next.add(key);
       return next;
     });
-  };
+  }, []);
 
-  const handleExpandAll = () => {
+  const handleSelectTreeRow = useCallback(
+    (row: FlattenedTreeRow) => {
+      if (row.node.nodeKind === 'prefix' && row.hasChildren) {
+        toggleExpand(row.nodeKey);
+      }
+      setSelectedNode({ nodeKey: row.nodeKey, fullPath: row.fullPath, node: row.node });
+    },
+    [toggleExpand]
+  );
+
+  const handleSelectAuditCard = useCallback((auditId: string) => {
+    setSelectedAuditId(auditId);
+    setTreeSearch('');
+  }, []);
+
+  const handleExpandAll = useCallback(() => {
     if (!detailData) return;
     setExpandedKeys(collectExpandableKeys(detailData.roots, 64));
-  };
+  }, [detailData]);
 
-  const handleCollapseAll = () => {
+  const handleCollapseAll = useCallback(() => {
     setExpandedKeys(new Set());
-  };
+    setTreeScrollTop(0);
+    if (treeScrollRef.current) {
+      treeScrollRef.current.scrollTop = 0;
+    }
+  }, []);
 
-  const handleResetFilters = () => {
+  const handleResetFilters = useCallback(() => {
     setOpFilter('all');
     setStatusFilter('all');
     setSearchInput('');
     setFromLocal('');
     setToLocal('');
     setPage(1);
-  };
+  }, []);
 
   const compressionRatioText = useMemo(() => {
     const s = detailData?.summary;
@@ -320,138 +592,16 @@ export function AuditLogModal({ onClose, onNotify }: AuditLogModalProps) {
     return `${formatBytes(s.uncompressedBytes)} → ${formatBytes(s.compressedBytes)} (GZip 节省 ${savedPct.toFixed(1)}%)`;
   }, [detailData]);
 
-  const renderTreeNodes = (nodes: AuditTreeNode[], parentPath: string, keyPrefix: string, depth: number) => {
-    return nodes.map((node, idx) => {
-      const nodeKey = `${keyPrefix}-${idx}`;
-      const fullPath = joinPathSegment(parentPath, node.name);
-      const hasChildren = Boolean(node.children && node.children.length > 0);
-      const isExpanded = expandedKeys.has(nodeKey);
-      const isSelected = selectedNode?.nodeKey === nodeKey;
+  const visibleTreeRows = useMemo(
+    () => (detailData && detailData.roots.length > 0 ? flattenVisibleTree(detailData.roots, expandedKeys) : []),
+    [detailData, expandedKeys]
+  );
 
-      return (
-        <div key={nodeKey}>
-          <div
-            className={`audit-tree-row ${isSelected ? 'selected' : ''} ${node.nodeKind === 'prefix' ? 'is-prefix' : ''}`}
-            style={{ paddingLeft: 8 + depth * 18 }}
-            onClick={() => {
-              if (node.nodeKind === 'prefix' && hasChildren) {
-                toggleExpand(nodeKey);
-              }
-              setSelectedNode({ nodeKey, fullPath, node });
-            }}
-          >
-            <span
-              className="audit-tree-caret"
-              onClick={(e) => {
-                if (!hasChildren) return;
-                e.stopPropagation();
-                toggleExpand(nodeKey);
-              }}
-            >
-              {hasChildren ? (isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />) : null}
-            </span>
-            <span className="audit-tree-icon">{renderNodeIcon(node.nodeKind)}</span>
-            <span className="audit-tree-name mono" title={fullPath}>
-              {node.name}
-            </span>
-
-            {node.nodeKind === 'prefix' && <span className="fs-tag">前缀</span>}
-            {node.isOperationTarget && <span className="audit-target-pill">目标</span>}
-            {node.isReparsePoint && <span className="badge badge-orphan_r">重解析点</span>}
-
-            {node.resultStatus && (
-              <span
-                className={`badge ${
-                  node.resultStatus === 'succeeded'
-                    ? 'badge-normal'
-                    : node.resultStatus === 'skipped'
-                      ? 'badge-orphan_i'
-                      : 'badge-corrupted_i'
-                }`}
-              >
-                {node.resultStatus === 'succeeded'
-                  ? '成功'
-                  : node.resultStatus === 'skipped'
-                    ? '跳过'
-                    : '失败'}
-              </span>
-            )}
-
-            <span className="audit-tree-meta mono">
-              {node.nodeKind === 'directory' &&
-                node.descendantFileCount !== null &&
-                node.descendantFileCount !== undefined && (
-                  <span style={{ marginRight: 8, color: 'var(--text-muted)' }}>
-                    {node.descendantFileCount} 文件
-                    {(node.descendantDirectoryCount ?? 0) > 0 ? ` / ${node.descendantDirectoryCount} 目录` : ''}
-                    {(node.descendantReparsePointCount ?? 0) > 0
-                      ? ` / ${node.descendantReparsePointCount} 链接`
-                      : ''}
-                  </span>
-                )}
-              {node.nodeKind !== 'reparse_point' ? formatBytes(node.sizeBytes) : '-'}
-            </span>
-          </div>
-
-          {hasChildren && isExpanded && renderTreeNodes(node.children!, fullPath, nodeKey, depth + 1)}
-        </div>
-      );
-    });
-  };
-
-  const renderSummaryCard = (item: AuditRecordSummary) => {
-    const op = OP_TYPE_META[item.operationType] ?? { label: item.operationType, className: '' };
-    const st = STATUS_META[item.status] ?? { label: item.status, className: '' };
-    const isActive = item.auditId === selectedAuditId;
-
-    return (
-      <div
-        key={item.auditId}
-        className={`audit-list-item ${isActive ? 'active' : ''}`}
-        onClick={() => {
-          setSelectedAuditId(item.auditId);
-          setTreeSearch('');
-        }}
-      >
-        <div className="audit-list-item-top">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-            <span className={`badge ${op.className}`}>
-              {renderOpIcon(item.operationType)}
-              {op.label}
-            </span>
-            <span className={`badge ${st.className}`}>{st.label}</span>
-          </div>
-          <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }} title={formatDateTime(item.startedAtUtc)}>
-            {formatRelativeAge(item.startedAtUtc) || formatDateTime(item.startedAtUtc)}
-          </span>
-        </div>
-
-        <div className="audit-list-item-mid">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            {item.isAdministrator ? <ShieldCheck size={12} color="#4ade80" /> : <ShieldAlert size={12} color="#fbbf24" />}
-            <span>{item.actorUser || '未知用户'}</span>
-          </span>
-          <span className="mono" style={{ color: 'var(--text-secondary)' }}>
-            {item.operationType === 'elevate'
-              ? item.requestParameters?.accepted
-                ? '已接受提权'
-                : '已拒绝'
-              : `${item.succeededCount}/${item.requestedCount} 项 · ${item.totalNodeCount} 节点 · ${formatBytes(item.totalSizeBytes)}`}
-          </span>
-        </div>
-
-        <div
-          className="audit-list-item-path mono"
-          title={item.samplePaths.join('\n') || item.requestParameters?.message || item.auditId}
-        >
-          {item.samplePaths[0] || item.requestParameters?.message || item.auditId}
-          {item.samplePaths.length > 1 ? ` 等 ${item.requestedCount} 项` : ''}
-        </div>
-      </div>
-    );
-  };
-
-  const summary = detailData?.summary ?? null;
+  const totalTreeHeight = visibleTreeRows.length * TREE_ROW_HEIGHT;
+  const startIndex = Math.max(0, Math.floor(treeScrollTop / TREE_ROW_HEIGHT) - TREE_OVERSCAN);
+  const visibleCount = Math.ceil(treeViewportHeight / TREE_ROW_HEIGHT) + TREE_OVERSCAN * 2;
+  const endIndex = Math.min(visibleTreeRows.length, startIndex + visibleCount);
+  const visibleSlice = visibleTreeRows.slice(startIndex, endIndex);
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -586,7 +736,14 @@ export function AuditLogModal({ onClose, onNotify }: AuditLogModalProps) {
               {listLoading && !listData ? (
                 <div className="empty-state">加载审计记录中...</div>
               ) : listData && listData.items.length > 0 ? (
-                listData.items.map(renderSummaryCard)
+                listData.items.map((item) => (
+                  <AuditListCard
+                    key={item.auditId}
+                    item={item}
+                    isActive={item.auditId === selectedAuditId}
+                    onSelect={handleSelectAuditCard}
+                  />
+                ))
               ) : (
                 <div className="empty-state">
                   <ScrollText size={26} />
@@ -791,8 +948,8 @@ export function AuditLogModal({ onClose, onNotify }: AuditLogModalProps) {
                     </div>
                   )}
 
-                  {/* Tree Area */}
-                  <div className="audit-tree-scroll">
+                  {/* Virtualized Tree Area */}
+                  <div className="audit-tree-scroll" ref={treeScrollRef} onScroll={handleTreeScroll}>
                     {summary.operationType === 'elevate' ? (
                       <div className="empty-state" style={{ padding: 28 }}>
                         <ShieldPlus size={26} color="#fbbf24" />
@@ -801,8 +958,20 @@ export function AuditLogModal({ onClose, onNotify }: AuditLogModalProps) {
                           {summary.requestParameters?.message || '已记录提权重启请求上下文。'}
                         </div>
                       </div>
-                    ) : detailData && detailData.roots.length > 0 ? (
-                      renderTreeNodes(detailData.roots, '', 'r', 0)
+                    ) : visibleTreeRows.length > 0 ? (
+                      <div style={{ height: totalTreeHeight, position: 'relative', minWidth: '100%' }}>
+                        <div style={{ transform: `translateY(${startIndex * TREE_ROW_HEIGHT}px)`, willChange: 'transform' }}>
+                          {visibleSlice.map((row) => (
+                            <AuditTreeRow
+                              key={row.nodeKey}
+                              row={row}
+                              isSelected={selectedNode?.nodeKey === row.nodeKey}
+                              onToggleExpand={toggleExpand}
+                              onSelectRow={handleSelectTreeRow}
+                            />
+                          ))}
+                        </div>
+                      </div>
                     ) : (
                       <div className="empty-state" style={{ padding: 28 }}>
                         {treeSearch ? '树内没有匹配当前关键字的节点' : '该审计记录没有文件树节点'}
